@@ -172,8 +172,19 @@ async function applyDark(page, dark) {
   } else if (dark === 'quarto-toggle') {
     // Toggle only when the page is not already dark (Quarto restores a saved scheme).
     await ev(page, async (cap) => {
-      if (!document.body.classList.contains('quarto-dark')) window.quartoToggleColorScheme();
-      await new Promise(requestAnimationFrame);
+      // Quarto's toggle swaps stylesheet <link>s, so the dark sheet can arrive after the class flips
+      // (dataimago#43: light styles read under a dark screenshot). Wait, up to cap, until the body's
+      // colours have changed (they come from the theme sheet), then for transitions. Not "every link
+      // has a .sheet": a disabled theme link or a blocked external sheet never gets one.
+      const look = () => { const cs = getComputedStyle(document.body); return `${cs.backgroundColor}|${cs.color}`; };
+      const before = look();
+      const wasDark = document.body.classList.contains('quarto-dark');
+      if (!wasDark) window.quartoToggleColorScheme();
+      const until = Date.now() + cap;
+      while (!wasDark && Date.now() < until) {
+        await new Promise(requestAnimationFrame);
+        if (look() !== before) break;
+      }
       await Promise.race([
         Promise.all(document.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished.catch(() => {}))),
         new Promise((r) => setTimeout(r, cap)),
@@ -549,6 +560,26 @@ if(localStorage.getItem('qcs')==='dark')document.body.classList.add('quarto-dark
     const rep = await capture({ baseDir: d, headDir: d, config: { targets: [{ name: 'q', pages: [{ name: 'a', path: '/' }, { name: 'b', path: '/two.html' }, { name: 'c', path: '/' }], build: { static: '.' }, dark: 'quarto-toggle', elements: ['body'] }] }, outDir: join(tmp, 'out9'), chromium });
     assert.deepEqual(rep.errors, []);
     for (const p of rep.targets[0].pages) assert.equal(p.darkNoEffect, false, p.name);
+  });
+
+  await check('capture: quarto-toggle waits for the dark stylesheet before reading styles', async () => {
+    // Quarto's toggle swaps stylesheet links, and the dark sheet arrives after the class flips: the
+    // styles must be read once it has applied (dataimago#43 read light styles under a dark screenshot).
+    // Base and head differ only in dark.css, so a read before the sheet arrives sees the shared
+    // light.css on both sides and reports no dark rows; a read after it reports the body's colour.
+    const site = (name, darkBg) => {
+      const d = join(tmp, name); mkdirSync(d);
+      writeFileSync(join(d, 'light.css'), 'body{background:#fff;color:#000}');
+      writeFileSync(join(d, 'dark.css'), `body{background:${darkBg};color:#eee}`);
+      writeFileSync(join(d, 'index.html'), `<!doctype html><link id="t" rel="stylesheet" href="light.css"><body><main><p>slow</p></main><script>
+window.quartoToggleColorScheme=()=>{document.body.classList.add('quarto-dark');setTimeout(()=>{document.getElementById('t').href='dark.css';},400);};</script></body>`);
+      return d;
+    };
+    const rep = await capture({ baseDir: site('qt-slow-base', '#111'), headDir: site('qt-slow-head', '#222'), config: { targets: [{ name: 'q', pages: [{ name: 'a', path: '/' }], build: { static: '.' }, dark: 'quarto-toggle', elements: ['body'] }] }, outDir: join(tmp, 'out-slow'), chromium });
+    assert.deepEqual(rep.errors, []);
+    const pg = rep.targets[0].pages[0];
+    assert.deepEqual(pg.modes.light.rows, [], 'light is the same on both sides');
+    assert.ok(pg.modes.dark.rows.some((r) => r.selector === 'body' && r.prop === 'background-color'), `dark rows: ${JSON.stringify(pg.modes.dark.rows)}`);
   });
 
   await check('capture: screenshots are full-page, bounded in height and size', async () => {

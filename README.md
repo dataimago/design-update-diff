@@ -7,7 +7,7 @@ reusable GitHub Actions workflow and the composite action it runs.
 promoted in dataimago's private design repository, and copied here by a publish
 step. Issues and pull requests here are not taken.
 
-This copy: source commit `c27a233781bb40cb9c1cd6d76d70661d2730801e`, action tree `edb9311bce261b727e451eb94de548cb0021aecd`. The tree is the git
+This copy: source commit `62ed9fb1714a9f213e41e326d0aef7d79d72cc7d`, action tree `5fa959226d8130ddfd475a3bf5cef3bd344c2392`. The tree is the git
 tree hash of `.github/actions/design-update-diff`; it is the same hash in the source, so the
 tree a comparison comment names maps back to the reviewed commit.
 
