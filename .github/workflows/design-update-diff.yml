@@ -1,0 +1,156 @@
+name: 🎨 Design update diff
+
+# The visual comparison on a design-update PR (sub-project B). Runs in an
+# enrolled consumer repo, called from its caller workflow (copied from
+# tools/design-update/reference-caller.yml) at the tag design-update-diff/v1.
+#
+#   capture  (UNTRUSTED)  checks out the PR's base and head, runs the project's own build
+#                         commands, screenshots light and dark, diffs computed styles.
+#                         contents: read, no secrets, no persisted credentials.
+#   post     (trusted)    downloads that artifact into a fresh directory, treats it as
+#                         hostile (post.mjs vets it), pushes the screenshots to
+#                         dataimago-design-update-shots/<id> and posts one marker comment.
+#                         No install, no build, no browser. Runs even when capture failed,
+#                         so a red check always carries an explanation. Posts nothing when
+#                         the PR's head has moved on (a newer run owns the comment).
+#
+# Every job lives here, so a fix reaches every project through the v1 tag. The
+# action is referenced by full path at the same tag, never ./ (that would
+# resolve in the caller's repo). Injection hygiene as in design-update.yml: no
+# `${{ }}` expression is interpolated into a run script. Checked by
+# tools/design-update/workflow-check.mjs.
+
+on:
+  workflow_call:
+    inputs:
+      entry-id:
+        description: The registry id of this consumer entry (its branch is dataimago/design-update/<id>)
+        type: string
+        required: true
+      path:
+        description: The entry's project directory inside the repo (its .dataimago/design-update.json lives there)
+        type: string
+        required: true
+      quarto-version:
+        description: Quarto version to install before the build (X.Y.Z); empty installs none
+        type: string
+        required: false
+        default: ''
+
+permissions: {}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # UNTRUSTED: the consumer's build and serve commands run in this job.
+  capture:
+    name: Build and capture
+    # Same-repo pull requests only: B's branches never come from a fork.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    concurrency:
+      # A new push supersedes the capture of the previous head.
+      group: design-update-diff-capture-${{ github.event.pull_request.number }}-${{ inputs.entry-id }}
+      cancel-in-progress: true
+    steps:
+      - name: Check out the base commit
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          path: base
+
+      - name: Check out the head commit
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: head
+
+      # Optional toolchain, for projects that build with more than Node. Pinned,
+      # and installed before the build because the build is the project's own.
+      - name: Check the toolchain inputs
+        env:
+          QUARTO_VERSION: ${{ inputs.quarto-version }}
+        run: |
+          if [ -n "$QUARTO_VERSION" ] && ! [[ "$QUARTO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::quarto-version must be X.Y.Z, got: $QUARTO_VERSION"
+            exit 1
+          fi
+
+      - name: Install Quarto
+        if: inputs.quarto-version != ''
+        uses: quarto-dev/quarto-actions/setup@8a96df13519ee81fd526f2dfca5962811136661b # v2.2.0
+        with:
+          version: ${{ inputs.quarto-version }}
+
+      - name: Build, screenshot and diff
+        uses: dataimago/design-update-diff/.github/actions/design-update-diff@v1
+        with:
+          mode: capture
+          entry-id: ${{ inputs.entry-id }}
+          path: ${{ inputs.path }}
+          base-dir: base
+          head-dir: head
+          report-dir: ${{ runner.temp }}/ddiff-report
+
+      - name: Upload the report and screenshots
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ddiff-${{ inputs.entry-id }}
+          path: ${{ runner.temp }}/ddiff-report
+          if-no-files-found: error
+          retention-days: 14
+
+  # Trusted: runs no consumer code. The artifact is input to vet, not a fact.
+  post:
+    name: Post the comparison
+    needs: capture
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      # Two runs never force-push the same shots branch or edit the comment at once.
+      group: design-update-diff-post-${{ github.repository }}-${{ inputs.entry-id }}
+      cancel-in-progress: false
+    steps:
+      # Only a successful capture's artifact is read; otherwise post says why it could not run.
+      - name: Fetch the capture artifact
+        if: needs.capture.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: ddiff-${{ inputs.entry-id }}
+          path: ${{ runner.temp }}/ddiff-in
+
+      # The shots push sends base64("x-access-token:<token>") in a header; mask that form too.
+      - name: Mask the token's base64 form
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          echo "::add-mask::$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          echo "::add-mask::${b64%%=*}"
+
+      # HEAD_SHA: post.mjs compares it with the PR's live head and posts nothing for a stale run.
+      - name: Post or edit the comparison comment
+        uses: dataimago/design-update-diff/.github/actions/design-update-diff@v1
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          mode: post
+          entry-id: ${{ inputs.entry-id }}
+          report-dir: ${{ runner.temp }}/ddiff-in
+          pr: ${{ github.event.pull_request.number }}
+          capture-result: ${{ needs.capture.result }}

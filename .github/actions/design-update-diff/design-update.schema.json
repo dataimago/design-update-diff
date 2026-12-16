@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "design-update.json",
+  "description": "Documentation of .dataimago/design-update.json. Validation is hand-rolled in lib/config.mjs (the action ships with zero dependencies); this file describes the same shape.",
+  "type": "object",
+  "required": ["targets"],
+  "properties": {
+    "targets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "pages", "build"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "pages": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "path"],
+              "properties": { "name": { "type": "string" }, "path": { "type": "string" } }
+            }
+          },
+          "build": {
+            "oneOf": [
+              {
+                "required": ["static"],
+                "properties": { "command": { "type": "string" }, "static": { "type": "string" } }
+              },
+              {
+                "required": ["serve", "url"],
+                "properties": {
+                  "command": { "type": "string" },
+                  "serve": { "type": "string" },
+                  "url": { "type": "string" },
+                  "ready": { "type": "string" }
+                }
+              }
+            ]
+          },
+          "dark": {
+            "default": "emulate",
+            "oneOf": [
+              { "enum": ["emulate", "quarto-toggle"] },
+              { "type": "object", "required": ["attribute", "value"], "properties": { "attribute": { "type": "string" }, "value": { "type": "string" } } },
+              { "type": "object", "required": ["class"], "properties": { "class": { "type": "string" } } }
+            ]
+          },
+          "elements": { "type": "array", "items": { "type": "string" } },
+          "lightOnly": {
+            "type": "boolean",
+            "default": false,
+            "description": "The target is light-only. Dark is still captured; the comment stays silent when dark changes nothing and warns when it does."
+          }
+        }
+      }
+    },
+    "vercelRoots": {
+      "description": "Repo-relative Root Directory of each Vercel project that deploys this repo. The screenshots commit carries {\"git\":{\"deploymentEnabled\":false}} as vercel.json there and at the repo root.",
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$", "maxLength": 200 }
+    }
+  }
+}

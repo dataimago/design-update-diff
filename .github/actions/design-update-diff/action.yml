@@ -1,0 +1,215 @@
+name: design-update-diff
+description: >-
+  Visual and computed-style comparison of a design-update PR (sub-project B).
+  mode=capture builds and screenshots the base and head trees (consumer code
+  runs here: contents read, no secrets). mode=post vets the capture artifact
+  and posts one marker comment (no install, no build, no browser).
+
+# Called only from .github/workflows/design-update-diff.yml, by full path at
+# the tag design-update-diff/v1. Inputs reach the scripts through env: only;
+# no `${{ }}` expression is interpolated into a run script. Checked by
+# tools/design-update/workflow-check.mjs.
+
+inputs:
+  mode:
+    description: capture or post
+    required: true
+  entry-id:
+    description: The registry id of the consumer entry (dataimago/design-update/<id>)
+    required: true
+  path:
+    description: The project directory inside the consumer repo (capture)
+    required: false
+    default: '.'
+  base-dir:
+    description: Workspace-relative checkout of the PR's base commit (capture)
+    required: false
+    default: ''
+  head-dir:
+    description: Workspace-relative checkout of the PR's head commit (capture)
+    required: false
+    default: ''
+  report-dir:
+    description: Capture writes the vetted report here; post reads the downloaded artifact from here
+    required: true
+  pr:
+    description: The pull request number (post)
+    required: false
+    default: ''
+  capture-result:
+    description: needs.capture.result (post); anything but success becomes a could-not-run comment
+    required: false
+    default: ''
+  version-tag:
+    description: The comparison version named in the comment when the action ref is a commit or unknown
+    required: false
+    default: design-update-diff/v1
+
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        ENTRY_ID: ${{ inputs.entry-id }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+      run: |
+        case "$MODE" in capture|post) ;; *) echo "::error::mode must be capture or post"; exit 1 ;; esac
+        if ! [[ "$ENTRY_ID" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+          echo "::error::entry-id is not a registry id"
+          exit 1
+        fi
+        if [ -z "$REPORT_DIR" ]; then
+          echo "::error::report-dir is empty"
+          exit 1
+        fi
+
+    # Capture only: post runs on the runner's preinstalled node, so no setup
+    # action ever runs next to the token. package-manager-cache: false: setup-node
+    # v5 would otherwise restore a cache keyed on whatever package.json it finds.
+    - name: Set up Node.js
+      if: inputs.mode == 'capture'
+      uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+      with:
+        node-version: '22'
+        package-manager-cache: false
+
+    - name: Resolve the project in both checkouts
+      id: dirs
+      if: inputs.mode == 'capture'
+      shell: bash
+      env:
+        PATH_IN: ${{ inputs.path }}
+        BASE_IN: ${{ inputs.base-dir }}
+        HEAD_IN: ${{ inputs.head-dir }}
+      run: |
+        # A plain relative path: no leading "/", no ".." segment, no odd characters.
+        if ! [[ "$PATH_IN" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || [[ "/$PATH_IN/" == */../* ]]; then
+          echo "::error::path must be a plain relative path inside the repo"
+          exit 1
+        fi
+        confine() {
+          local side="$1" dir="$2" root target
+          if ! [[ "$dir" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$dir" = "." ] || [ "$dir" = ".." ]; then
+            echo "::error::$side-dir must be one workspace-relative directory name"
+            exit 1
+          fi
+          root="$(realpath -e "$GITHUB_WORKSPACE/$dir")"
+          # A committed symlink must not carry the project outside its checkout.
+          if ! target="$(realpath -e "$root/$PATH_IN")"; then
+            echo "::error::$PATH_IN does not exist in the $side commit"
+            exit 1
+          fi
+          if [ "$target" != "$root" ] && [[ "$target" != "$root"/* ]]; then
+            echo "::error::$PATH_IN resolves outside the $side checkout"
+            exit 1
+          fi
+          # A newline would start a second GITHUB_OUTPUT entry.
+          if [[ "$target" == *$'\n'* || "$target" == *$'\r'* ]]; then
+            echo "::error::the resolved $side path contains a line break"
+            exit 1
+          fi
+          echo "$side=$target" >> "$GITHUB_OUTPUT"
+        }
+        confine base "$BASE_IN"
+        confine head "$HEAD_IN"
+
+    # In its own directory, so a consumer .npmrc in the workspace is never read.
+    # --ignore-scripts: playwright-core runs no install script; the browser comes next.
+    - name: Install playwright-core and Chromium
+      if: inputs.mode == 'capture'
+      shell: bash
+      run: |
+        rm -rf "$RUNNER_TEMP/ddiff" && mkdir -p "$RUNNER_TEMP/ddiff"
+        cd "$RUNNER_TEMP/ddiff"
+        npm install --prefix "$RUNNER_TEMP/ddiff" playwright-core@1.64.1 --ignore-scripts
+        npx --prefix "$RUNNER_TEMP/ddiff" playwright-core install --with-deps chromium
+
+    # Consumer build commands run here, with a scrubbed env (capture.mjs).
+    - name: Build and capture base and head
+      if: inputs.mode == 'capture'
+      shell: bash
+      env:
+        BASE: ${{ steps.dirs.outputs.base }}
+        HEAD: ${{ steps.dirs.outputs.head }}
+      run: |
+        RAW="$RUNNER_TEMP/ddiff-raw"
+        rm -rf "$RAW" && mkdir -p "$RAW"
+        cd "$RUNNER_TEMP"
+        export DDIFF_PW="$RUNNER_TEMP/ddiff"
+        node "$GITHUB_ACTION_PATH/capture.mjs" --base "$BASE" --head "$HEAD" --out "$RAW"
+
+    # upload-artifact follows symlinks. Accept only report.json and plain PNGs,
+    # copied into a directory this step makes.
+    - name: Accept only report.json and plain PNGs
+      if: inputs.mode == 'capture'
+      shell: bash
+      env:
+        REPORT_DIR: ${{ inputs.report-dir }}
+      run: |
+        RAW="$RUNNER_TEMP/ddiff-raw"
+        if [ -e "$REPORT_DIR" ]; then
+          echo "::error::report-dir already exists"
+          exit 1
+        fi
+        mkdir -p "$REPORT_DIR"
+        while IFS= read -r -d '' f; do
+          name="${f##*/}"
+          if [ -L "$f" ] || [ ! -f "$f" ] || ! [[ "$name" == report.json || "$name" =~ ^[A-Za-z0-9._-]+\.png$ ]]; then
+            echo "::error::unexpected entry in the capture output"
+            exit 1
+          fi
+          cp -- "$f" "$REPORT_DIR/$name"
+        done < <(find "$RAW" -mindepth 1 -maxdepth 1 -print0)
+        if [ ! -f "$REPORT_DIR/report.json" ]; then
+          echo "::error::capture wrote no report.json"
+          exit 1
+        fi
+
+    # No install, no build, no browser: post.mjs only, on the runner's node. It
+    # first reads the PR's live head and posts nothing for a superseded HEAD_SHA
+    # (set by the calling step's env:). Then it vets the artifact, pushes the
+    # screenshots to dataimago-design-update-shots/<id>, posts or edits the
+    # marker comment, and exits 1 (after commenting) when the comparison could not
+    # run: no usable report, a page not compared (its errors lead the comment), or
+    # screenshots that could not be hosted. A change alone never fails it.
+    # The comment names the tag and the git tree of this action directory, which
+    # the promotion summary maps back to a commit.
+    - name: Post the comparison comment
+      if: inputs.mode == 'post'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        ENTRY_ID: ${{ inputs.entry-id }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+        PR: ${{ inputs.pr }}
+        CAPTURE_RESULT: ${{ inputs.capture-result }}
+        VERSION_TAG: ${{ inputs.version-tag }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        if ! [[ "$PR" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::pr must be a pull request number"
+          exit 1
+        fi
+        if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::HEAD_SHA must be the pull request head commit (set it in the calling step's env:)"
+          exit 1
+        fi
+        # The comparison version: the ref this action ran at (the tree is hashed by post.mjs).
+        tag="$VERSION_TAG"
+        if [[ "$ACTION_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+          tag="$ACTION_REF"
+        fi
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+        args=(--report-dir "$REPORT_DIR" --pr "$PR" --id "$ENTRY_ID" --head-sha "$HEAD_SHA" --tag "$tag" --action-tree "$GITHUB_ACTION_PATH" --run-url "$run_url")
+        case "$CAPTURE_RESULT" in
+          success) ;;
+          failure|cancelled|skipped) args+=(--error "the capture job did not succeed ($CAPTURE_RESULT); see the workflow run") ;;
+          *) args+=(--error "the capture job's result is unknown; see the workflow run") ;;
+        esac
+        if [ "$CAPTURE_RESULT" != "success" ]; then
+          echo "::warning::capture did not succeed ($CAPTURE_RESULT); posting the could-not-run comment"
+        fi
+        cd "$RUNNER_TEMP"
+        node "$GITHUB_ACTION_PATH/post.mjs" "${args[@]}"
