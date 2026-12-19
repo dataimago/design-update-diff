@@ -166,6 +166,22 @@ const settleIn = async (cap) => {
   ]);
 };
 
+/**
+ * A page that draws its content in the browser after `load` (a Next.js client page restoring a
+ * draft) can have none of it yet when `load` fires, so its elements would be read as absent
+ * (dissertation-ai#425). Wait until the DOM has gone `quiet` ms without a change, at most `cap`.
+ * A page that never stops changing (a ticking clock) costs the cap.
+ */
+export const QUIET_MS = 300;
+const quietIn = ([quiet, cap]) => new Promise((resolve) => {
+  let still;
+  const done = () => { obs.disconnect(); clearTimeout(still); clearTimeout(limit); resolve(); };
+  const obs = new MutationObserver(() => { clearTimeout(still); still = setTimeout(done, quiet); });
+  obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  still = setTimeout(done, quiet);
+  const limit = setTimeout(done, cap);
+});
+
 async function applyDark(page, dark) {
   if (dark === 'emulate') {
     await bounded(page.emulateMedia({ colorScheme: 'dark' }), LIMITS.step, 'emulateMedia');
@@ -304,6 +320,7 @@ async function shoot(browser, base, pg, dark, selectors, errors, where) {
     page.setDefaultTimeout(LIMITS.step);
     await bounded(page.goto(url.href, { waitUntil: 'load', timeout: LIMITS.nav }), LIMITS.nav + 2000, 'page.goto');
     await ev(page, () => Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))]));
+    await ev(page, quietIn, [QUIET_MS, SETTLE_CAP]);
     const out = { light: {}, dark: {} };
     for (const mode of ['light', 'dark']) {
       if (mode === 'dark') await applyDark(page, dark);
@@ -369,7 +386,11 @@ export async function capture({ baseDir, headDir, config, baseConfig = config, o
         const pageHex = toOpaqueHex(h[mode].bg, '#ffffff') ?? '#ffffff';
         modes[mode] = { rows: diffStyles(b[mode].snap, h[mode].snap, { pageHex }), ...files };
       }
-      const noEffect = (s) => JSON.stringify(s.light.snap) === JSON.stringify(s.dark.snap) && s.light.png.equals(s.dark.png);
+      // Dark had no effect when light and dark agree under the filter the table uses (token
+      // variables and other ignored properties flip under dark on a light-pinned page while
+      // nothing drawn changes: sessions#16, rpkg-ai#32) and the screenshots are identical.
+      const noEffect = (s) => diffStyles(s.light.snap, s.dark.snap, { pageHex: toOpaqueHex(s.light.bg, '#ffffff') ?? '#ffffff' }).length === 0
+        && s.light.png.equals(s.dark.png);
       return { name: pg.name, modes, darkNoEffect: noEffect(b) && noEffect(h), ...(t.lightOnly ? { darkChanges: !noEffect(h) } : {}) };
     }).filter(Boolean);
     report.targets.push({ name: t.name, ...(t.lightOnly ? { lightOnly: true } : {}), pages });
@@ -461,6 +482,71 @@ async function selfTest() {
     const plain = await capture({ baseDir, headDir, config: mk(), outDir: join(tmp, 'out-lo3'), chromium });
     assert.equal('lightOnly' in plain.targets[0], false);
     assert.equal('darkChanges' in plain.targets[0].pages[0], false);
+  });
+
+  await check('capture: token variables that flip under dark do not count as dark changing a light-only page (sessions#16, rpkg-ai#32)', async () => {
+    const d = join(tmp, 'vars'); mkdirSync(d);
+    writeFileSync(join(d, 'index.html'), `<!doctype html><html lang="en"><style>
+:root { --surface: #fdf9f2; --ink: #1a1a1a; }
+@media (prefers-color-scheme: dark) { :root { --surface: #141410; --ink: #ededeb; } }
+body { margin: 0; background: #fdf9f2; color: #1a1a1a; }
+</style><body><main><h2>Title</h2><p>Text</p></main></body></html>`);
+    const cfg = { targets: [{ name: 'v', pages: [{ name: 'p', path: '/' }], build: { static: '.' }, dark: 'emulate', lightOnly: true, elements: ['body', 'h2', 'main p'] }] };
+    const rep = await capture({ baseDir: d, headDir: d, config: cfg, outDir: join(tmp, 'out-vars'), chromium });
+    assert.deepEqual(rep.errors, []);
+    assert.equal(rep.targets[0].pages[0].darkChanges, false);
+    assert.equal(rep.targets[0].pages[0].darkNoEffect, true);
+  });
+
+  await check('capture: content a page draws after load is measured, not reported absent (dissertation-ai#425)', async () => {
+    // The late page keeps changing for 600 ms after load (past QUIET_MS, so a fixed sleep would
+    // measure too early), then draws its content and goes still.
+    const page = (late) => `<!doctype html><html lang="en"><style>body{margin:0;background:#fdf9f2;color:#1a1a1a}h2{font-size:24px}</style><body><main id="m">${late ? '' : '<h2>Section 1</h2><p>First.</p>'}</main><div id="s"></div>${late ? `<script>
+addEventListener('load', () => { let n = 0; const t = setInterval(() => { document.getElementById('s').textContent = String(++n); if (n === 6) { clearInterval(t); document.getElementById('m').innerHTML = '<h2>Section 1</h2><p>First.</p>'; } }, 100); });
+</script>` : ''}</body></html>`;
+    const b = join(tmp, 'late-base'), h = join(tmp, 'late-head'); mkdirSync(b); mkdirSync(h);
+    writeFileSync(join(b, 'index.html'), page(false)); writeFileSync(join(h, 'index.html'), page(true));
+    const cfg = { targets: [{ name: 'l', pages: [{ name: 'p', path: '/' }], build: { static: '.' }, dark: 'emulate', elements: ['h2', 'main p'] }] };
+    const rep = await capture({ baseDir: b, headDir: h, config: cfg, outDir: join(tmp, 'out-late'), chromium });
+    assert.deepEqual(rep.errors, []);
+    assert.deepEqual(rep.targets[0].pages[0].modes.light.rows, []);
+    assert.deepEqual(rep.targets[0].pages[0].modes.dark.rows, []);
+  });
+
+  await check('capture: the settle wait resets on each change and stops at its cap', async () => {
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const timed = async (html, cap) => {
+        // A fresh page each time: setContent keeps the window, and with it the last page's timers.
+        const page = await browser.newPage();
+        await page.setContent(html);
+        return page.evaluate(async ([fn, quiet, cap]) => { const t0 = performance.now(); await (0, eval)(fn)([quiet, cap]); return performance.now() - t0; }, [quietIn.toString(), QUIET_MS, cap]);
+      };
+      const tick = '<p id="t"></p><script>let n = 0; setInterval(() => { document.getElementById("t").textContent = String(++n); }, 50);</script>';
+      const burst = '<p id="t"></p><script>let n = 0; const i = setInterval(() => { document.getElementById("t").textContent = String(++n); if (n === 6) clearInterval(i); }, 100);</script>';
+      const still = '<p>still</p>';
+      const capped = await timed(tick, 1500);
+      assert.ok(capped >= 1450 && capped < 2000, `never-still page took ${capped}ms, not the 1500 ms cap`);
+      // The burst's ticks start at parse, before t0, so the floor allows 300 ms for setContent and the round trip;
+      // a plain QUIET_MS sleep still measures about 300 ms, under it.
+      const settled = await timed(burst, 3000);
+      assert.ok(settled >= 600 + QUIET_MS - 300 && settled < 600 + QUIET_MS + 600, `changing-then-still page took ${settled}ms`);
+      const quiet = await timed(still, 3000);
+      assert.ok(quiet >= QUIET_MS - 50 && quiet < QUIET_MS + 400, `still page took ${quiet}ms`);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  await check('capture: a page that never stops changing waits only the cap, then is measured', async () => {
+    const d = join(tmp, 'tick'); mkdirSync(d);
+    writeFileSync(join(d, 'index.html'), `<!doctype html><body><main><h2>Saved <span id="t">0</span></h2><p>x</p></main><script>
+let n = 0; setInterval(() => { document.getElementById('t').textContent = String(++n); }, 50);</script></body>`);
+    const t0 = Date.now();
+    const rep = await capture({ baseDir: d, headDir: d, config: { targets: [{ name: 't', pages: [{ name: 'p', path: '/' }], build: { static: '.' }, dark: 'emulate', elements: ['h2', 'main p'] }] }, outDir: join(tmp, 'out-tick'), chromium });
+    assert.deepEqual(rep.errors, []);
+    assert.deepEqual(rep.targets[0].pages[0].modes.light.rows, []);
+    assert.ok(Date.now() - t0 < 2 * (SETTLE_CAP + 10_000), `took ${Date.now() - t0}ms`);
   });
 
   await check('capture: a bad selector is a report error, not a crash', async () => {
