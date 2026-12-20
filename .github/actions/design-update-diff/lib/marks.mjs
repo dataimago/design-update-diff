@@ -12,7 +12,8 @@ import { createRequire } from 'node:module';
 import { join, relative, sep } from 'node:path';
 import { readWorkspacePatterns, expandWorkspaces } from './workspaces.mjs';
 
-export const MARKS = { json: 512 * 1024, svg: 256 * 1024, rowH: 100, headerH: 40, deadline: 60_000 };
+/** omitted: post accepts at most 500 listed past the sheet; the rest are only counted. */
+export const MARKS = { json: 512 * 1024, svg: 256 * 1024, rowH: 100, headerH: 40, deadline: 60_000, omitted: 500 };
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,80}$/;
 /** The house --color-surface-page, --contrast-readable and --color-interactive-accent per mode. */
 export const PALETTE = {
@@ -38,33 +39,46 @@ function safeRead(root, file, cap, what) {
 
 /**
  * Which brand package this project installed. 'none': no manifest (root or pnpm workspace
- * member) declares it. 'unresolved': one does, but it is not installed, resolves outside the
- * project, or the workspace list cannot be read. 'found': the package's real directory.
- * Lookup follows Node's own node_modules search from each declaring manifest, without going
- * through the package's exports (its package.json is not exported).
+ * member) declares it. 'unresolved': one does, but it is not installed or resolves outside the
+ * project; or the root does not declare it and the workspace list cannot be read. 'found': the
+ * package's real directory. The root manifest is looked at first, so an unreadable workspace
+ * list only matters when the root does not declare the package. Lookup follows Node's own
+ * node_modules search from each declaring manifest, without going through the package's
+ * exports (its package.json is not exported). `why` completes "@dataimago/brand …".
  */
 export function findBrand(projectDir) {
   let root;
   try { root = realpathSync(projectDir); } catch { return { state: 'none' }; }
-  let members;
-  try { members = expandWorkspaces(root, readWorkspacePatterns(join(root, 'pnpm-workspace.yaml'))); } catch (e) { return { state: 'unresolved', why: e.message }; }
   let declared = null;
-  for (const m of ['.', ...members]) {
+  const look = (m) => {
     const mdir = join(root, m);
     let pj;
-    try { pj = JSON.parse(safeRead(root, join(mdir, 'package.json'), PKG_JSON_CAP, 'package.json')); } catch { continue; }
-    if (!FIELDS.some((f) => pj?.[f] && typeof pj[f] === 'object' && Object.hasOwn(pj[f], PKG))) continue;
+    try { pj = JSON.parse(safeRead(root, join(mdir, 'package.json'), PKG_JSON_CAP, 'package.json')); } catch { return null; }
+    if (!FIELDS.some((f) => pj?.[f] && typeof pj[f] === 'object' && Object.hasOwn(pj[f], PKG))) return null;
     declared ??= relative(root, join(mdir, 'package.json')) || 'package.json';
     const paths = createRequire(join(mdir, 'package.json')).resolve.paths(PKG) ?? [];
     for (const p of paths) {
       const cand = join(p, ...PKG.split('/'));
       if (!existsSync(join(cand, 'package.json'))) continue;
       const real = realpathSync(cand);
-      if (!inside(root, real)) return { state: 'unresolved', why: `${PKG} resolves outside the project` };
+      if (!inside(root, real)) return { state: 'unresolved', why: 'resolves outside the project' };
       return { state: 'found', dir: real };
     }
+    return null;
+  };
+  const atRoot = look('.');
+  if (atRoot) return atRoot;
+  let members;
+  try { members = expandWorkspaces(root, readWorkspacePatterns(join(root, 'pnpm-workspace.yaml'))); } catch (e) {
+    return { state: 'unresolved', why: declared
+      ? `is declared in ${declared} but not installed there, and the workspace members could not be looked at (${e.message})`
+      : `could not be looked for in the workspace members (${e.message})` };
   }
-  return declared ? { state: 'unresolved', why: `declared in ${declared} but not installed` } : { state: 'none' };
+  for (const m of members) {
+    const r = look(m);
+    if (r) return r;
+  }
+  return declared ? { state: 'unresolved', why: `is declared in ${declared} but not installed` } : { state: 'none' };
 }
 
 const posNum = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 10_000;
@@ -122,10 +136,18 @@ export function diffMarks(base, head, skip = new Set()) {
   return rows.sort((x, y) => ORDER[x.state] - ORDER[y.state] || (x.slug < y.slug ? -1 : x.slug > y.slug ? 1 : 0));
 }
 
-/** The rows that fit a sheet `maxHeight` px high; the rest are listed by slug and state. */
+/**
+ * The rows that fit a sheet `maxHeight` px high; the next MARKS.omitted are listed by slug and
+ * state, and `more` counts any past those, by state.
+ */
 export function layoutRows(rows, maxHeight) {
   const fit = Math.max(0, Math.floor((maxHeight - MARKS.headerH) / MARKS.rowH));
-  return { drawn: rows.slice(0, fit), omitted: rows.slice(fit).map(({ slug, state }) => ({ slug, state })) };
+  const rest = rows.slice(fit);
+  return {
+    drawn: rows.slice(0, fit),
+    omitted: rest.slice(0, MARKS.omitted).map(({ slug, state }) => ({ slug, state })),
+    more: Object.fromEntries(['changed', 'added', 'removed'].map((st) => [st, rest.slice(MARKS.omitted).filter((r) => r.state === st).length])),
+  };
 }
 
 export const cellName = (i, side, pose) => `m${i}-${side}-${pose}`;

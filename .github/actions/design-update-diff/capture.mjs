@@ -430,7 +430,7 @@ export async function drawSheet({ browser, drawn, mode, errors }) {
       return out;
     }, durations);
     // One shot of the frozen cells, compared region by region on a canvas in the page itself.
-    const frozen = await screenshot(page, errors, `marks ${mode}`);
+    const frozen = await screenshot(page, errors, `marks: ${mode} sheet`);
     const pairs = drawn.flatMap((row, i) => ['base', 'head'].filter((side) => row[side]).map((side) => [i, side, rects[cellName(i, side, 'rest')], rects[cellName(i, side, 'hover')]]));
     const same = await ev(page, async ([b64, pairs]) => {
       const img = new Image(); img.src = `data:image/png;base64,${b64}`; await img.decode();
@@ -445,7 +445,7 @@ export async function drawSheet({ browser, drawn, mode, errors }) {
       if (flags[i].base || flags[i].head) el.textContent = 'hover looks like rest';
       return el.textContent;
     }), hoverLikeRest);
-    const png = labels.some(Boolean) ? await screenshot(page, errors, `marks ${mode}`) : frozen;
+    const png = labels.some(Boolean) ? await screenshot(page, errors, `marks: ${mode} sheet`) : frozen;
     return { png, hoverLikeRest, rects, labels };
   } finally {
     await bounded(context.close(), LIMITS.close, 'context.close').catch(() => {});
@@ -464,8 +464,8 @@ export async function captureMarks({ chromium, baseDir, headDir, outDir, errors,
   for (const [side, dir] of [['base', baseDir], ['head', headDir]]) {
     let f;
     // findBrand converts what it expects; anything else (a file vanishing mid-lookup) is one error too.
-    try { f = findBrand(dir); } catch (e) { f = { state: 'unresolved', why: String(e?.message ?? e).split('\n')[0] }; }
-    if (f.state === 'unresolved') { errors.push(`marks: ${side}: @dataimago/brand is declared but does not resolve (${f.why})`); return undefined; }
+    try { f = findBrand(dir); } catch (e) { f = { state: 'unresolved', why: `could not be looked up (${String(e?.message ?? e).split('\n')[0]})` }; }
+    if (f.state === 'unresolved') { errors.push(`marks: ${side}: @dataimago/brand ${f.why}`); return undefined; }
     if (f.state === 'none') { sides[side] = { version: null, marks: new Map(), failed: new Set() }; continue; }
     try {
       const r = readMarks(f.dir, dir);
@@ -478,7 +478,7 @@ export async function captureMarks({ chromium, baseDir, headDir, outDir, errors,
   }
   const rows = diffMarks(sides.base.marks, sides.head.marks, new Set([...sides.base.failed, ...sides.head.failed]));
   if (!rows.length) return undefined;
-  const { drawn, omitted } = layoutRows(rows, SHOT.maxHeight);
+  const { drawn, omitted, more } = layoutRows(rows, SHOT.maxHeight);
   let browser = null, timedOut = false, timer;
   const expired = new Promise((_, rej) => { timer = setTimeout(() => { timedOut = true; browser?.close().catch(() => {}); rej(new Error('deadline')); }, deadline); });
   expired.catch(() => {});
@@ -499,7 +499,7 @@ export async function captureMarks({ chromium, baseDir, headDir, outDir, errors,
         base: shots.light.hoverLikeRest[i].base || shots.dark.hoverLikeRest[i].base,
         head: shots.light.hoverLikeRest[i].head || shots.dark.hoverLikeRest[i].head,
       } })),
-      omitted, light: 'marks-light.png', dark: 'marks-dark.png',
+      omitted, more, light: 'marks-light.png', dark: 'marks-dark.png',
     };
   } catch (e) {
     errors.push(timedOut ? `marks: the marks step passed its ${deadline / 1000} s deadline; the marks are not shown` : `marks: ${String(e.message).split('\n')[0]}`);
@@ -949,6 +949,16 @@ window.quartoToggleColorScheme=()=>{document.body.classList.add('quarto-dark');s
     near(await pixel(d.png, d.rects[cellName(0, 'head', 'rest')]), [237, 237, 235], 'dark ink');
   });
 
+  await check('marks: an oversize sheet shot is a "marks: " error (followups 8)', async () => {
+    const row = { slug: 'o', state: 'added', base: null, head: mark('o', {}) };
+    const cap = SHOT.maxBytes;
+    SHOT.maxBytes = 64;
+    let s;
+    try { s = await sheet([row], 'light'); } finally { SHOT.maxBytes = cap; }
+    assert.ok(s.errors.length >= 1, 'the oversize shot is reported');
+    for (const e of s.errors) assert.match(e, /^marks: light sheet: /);
+  });
+
   await check('marks: a script inside a mark cannot reach the sheet', async () => {
     // Review of ddc63e5: a srcdoc cell runs scripts in the sheet's own realm, so one mark could
     // fake the hover-like-rest compare (or the freeze) for every cell. Cells are sandboxed.
@@ -997,7 +1007,7 @@ window.quartoToggleColorScheme=()=>{document.body.classList.add('quarto-dark');s
     assert.equal(r.marks.base, null);
     r = await run((b, h) => { brand(b, { install: false }); brand(h, { marks: same }); });
     assert.equal(r.marks, undefined);
-    assert.equal(r.errors.length, 1); assert.match(r.errors[0], /^marks: base: .*does not resolve/);
+    assert.deepEqual(r.errors, ['marks: base: @dataimago/brand is declared in package.json but not installed']);
     r = await run((b, h) => { brand(b, { marks: same }); writeFileSync(join(brand(h, { marks: same }), 'dist', 'marks.json'), '{'); });
     assert.equal(r.marks, undefined);
     assert.equal(r.errors.length, 1); assert.match(r.errors[0], /^marks: head: /);

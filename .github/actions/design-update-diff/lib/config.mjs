@@ -112,6 +112,9 @@ export function loadConfig(dir) {
     const f = `targets[${i}]`;
     if (!isObj(t)) fail(f, 'must be an object');
     if (!isStr(t.name)) fail(`${f}.name`, 'must be a non-empty string');
+    // Capture's page errors start with the target's name; "marks: " is the marks step's own prefix,
+    // which post's incomplete() never counts as a page left uncompared.
+    if (/^marks:/i.test(t.name)) fail(`${f}.name`, 'must not start with "marks:" (the daily marks step\'s prefix for its errors)');
     if (!Array.isArray(t.pages) || t.pages.length === 0) fail(`${f}.pages`, 'must be a non-empty array');
     const pages = t.pages.map((p, j) => {
       if (!isObj(p) || !isStr(p.name) || !isStr(p.path)) fail(`${f}.pages[${j}]`, 'needs string name and path');

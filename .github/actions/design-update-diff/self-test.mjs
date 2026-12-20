@@ -15,10 +15,10 @@ import { parse, converter, differenceCiede2000 } from 'culori';
 import { parseColour, toOpaqueHex, deltaE2000, sameColour } from './lib/colour.mjs';
 import { diffStyles, DEFAULT_ELEMENTS } from './lib/style-diff.mjs';
 import { loadConfig, MAX_PAGES } from './lib/config.mjs';
-import { renderComment, prepareArtifact, post, hostImages, githubClient, makeGit, vetArtifact, vetPng, MARKER, actionTree, runPost, CAPS } from './post.mjs';
+import { renderComment, incomplete, prepareArtifact, post, hostImages, githubClient, makeGit, vetArtifact, vetPng, MARKER, actionTree, runPost, CAPS } from './post.mjs';
 import { execFileSync } from 'node:child_process';
 import { symlinkSync, readdirSync, rmSync, existsSync, readFileSync } from 'node:fs';
-import { runCapture, runCommand } from './capture.mjs';
+import { runCapture, runCommand, captureMarks } from './capture.mjs';
 import { parseWorkspacePatterns, readWorkspacePatterns, expandWorkspaces } from './lib/workspaces.mjs';
 import { findBrand, readMarks, diffMarks, layoutRows, sheetHtml, cellName, MARKS, SLUG, PALETTE } from './lib/marks.mjs';
 import { brand, markSvg } from './fixtures/brand.mjs';
@@ -243,6 +243,31 @@ check('marks: an unsupported workspace pattern is unresolved, not a throw', () =
   assert.match(f.why, /unsupported or unsafe/);
 });
 
+check('marks: a root dependency is found despite an unsupported workspace pattern (followups 2)', () => {
+  const p = mtmp();
+  brand(p, { marks: [{ slug: 'x' }] });
+  writeFileSync(join(p, 'pnpm-workspace.yaml'), "packages: ['apps/**']\n");
+  const f = findBrand(p);
+  assert.equal(f.state, 'found', JSON.stringify(f));
+  const q = mtmp(); brand(q, { install: false });
+  writeFileSync(join(q, 'pnpm-workspace.yaml'), "packages: ['apps/**']\n");
+  assert.deepEqual(findBrand(q), { state: 'unresolved', why: 'is declared in package.json but not installed there, and the workspace members could not be looked at (unsupported or unsafe workspace pattern: apps/**)' });
+});
+
+check('marks: an unreadable workspace list never says "declared" (followups 2)', async () => {
+  const b = mtmp(), h = mtmp();
+  writeFileSync(join(b, 'package.json'), '{"name":"root","private":true}');
+  writeFileSync(join(b, 'pnpm-workspace.yaml'), "packages: ['apps/**']\n");
+  brand(h, { marks: [{ slug: 'x' }] });
+  const errors = [];
+  assert.equal(await captureMarks({ chromium: null, baseDir: b, headDir: h, outDir: mtmp(), errors }), undefined);
+  assert.deepEqual(errors, ['marks: base: @dataimago/brand could not be looked for in the workspace members (unsupported or unsafe workspace pattern: apps/**)']);
+  const u = mtmp(); brand(u, { install: false });
+  const e2 = [];
+  await captureMarks({ chromium: null, baseDir: u, headDir: h, outDir: mtmp(), errors: e2 });
+  assert.deepEqual(e2, ['marks: base: @dataimago/brand is declared in package.json but not installed']);
+});
+
 check('marks: escapes are refused', () => {
   const evil = mtmp(); writeFileSync(join(evil, 'marks.json'), '[]'); writeFileSync(join(evil, 'x.svg'), '<svg/>');
   const p = mtmp(); const dir = brand(p, { marks: [{ slug: 'ok' }, { slug: 'leak' }] });
@@ -281,6 +306,24 @@ check('marks: layoutRows overflows past maxHeight', () => {
   assert.equal(omitted.length, 11);
   assert.deepEqual(omitted[0], { slug: 'm79', state: 'added' });
   assert.ok(MARKS.headerH + drawn.length * MARKS.rowH <= 8000);
+});
+
+check('marks: the omitted list stops at MARKS.omitted and counts the rest (followups 1)', () => {
+  const rows = Array.from({ length: 79 + 507 }, (_, i) => ({ slug: `m${String(i).padStart(3, '0')}`, state: 'added', base: null, head: {} }));
+  const { drawn, omitted, more } = layoutRows(rows, 8000);
+  assert.equal(MARKS.omitted, 500);
+  assert.equal(drawn.length, 79);
+  assert.equal(omitted.length, 500);
+  assert.deepEqual(more, { changed: 0, added: 7, removed: 0 });
+  assert.deepEqual(layoutRows(rows.slice(0, 90), 8000).more, { changed: 0, added: 0, removed: 0 });
+  const mixed = layoutRows([...rows.slice(0, 579), { slug: 'zc', state: 'removed' }, { slug: 'zd', state: 'removed' }], 8000).more;
+  assert.deepEqual(mixed, { changed: 0, added: 0, removed: 2 });
+  // post accepts what capture writes at the cap
+  const marks = { base: null, head: '1', rows: drawn.map((r) => ({ slug: r.slug, state: r.state, hoverLikeRest: { base: false, head: false } })), omitted, more, light: 'marks-light.png', dark: 'marks-dark.png' };
+  const md = renderComment({ report: { targets: [], marks }, version: null, runUrl: null, images: () => null });
+  assert.ok(!md.includes('unexpected shape'), md.slice(0, 300));
+  assert.ok(md.includes('0 changed, 586 added, 0 removed.'), 'the summary counts the unlisted marks too');
+  assert.ok(md.includes('- … and 7 more, not listed'), md.slice(-400));
 });
 
 check('marks: sheetHtml escapes srcdoc', () => {
@@ -911,6 +954,40 @@ check('post: a malformed marks block is an unexpected shape', () => {
     assert.ok(md.includes('report.json has an unexpected shape'), JSON.stringify(b).slice(0, 80));
   }
   assert.ok(!renderComment({ ...baseArgs, report: { ...sampleReport, marks: marksBlock } }).includes('unexpected shape'));
+});
+
+check('post: more must be a count (followups 1)', () => {
+  const c = (o) => ({ changed: 0, added: 0, removed: 0, ...o });
+  for (const more of [3, c({ added: -1 }), c({ added: 1.5 }), c({ added: '3' }), c({ added: 1e7 }), { changed: 0, added: 0 }, c({ extra: 1 })]) {
+    const md = renderComment({ ...baseArgs, report: { ...sampleReport, marks: { ...marksBlock, more } } });
+    assert.ok(md.includes('report.json has an unexpected shape'), String(more));
+  }
+  const ok = renderComment({ ...baseArgs, report: { ...sampleReport, marks: { ...marksBlock, more: c({}) } } });
+  assert.ok(!ok.includes('unexpected shape') && !ok.includes('more, not listed'));
+  const two = renderComment({ ...baseArgs, report: { ...sampleReport, marks: { ...marksBlock, more: c({ changed: 2, removed: 3 }) } } });
+  assert.ok(two.includes('3 changed, 2 added, 3 removed.') && two.includes('- … and 5 more, not listed'), two);
+});
+
+check('config: a target name cannot start "marks:" (review of 467e3d8)', () => {
+  // A page error starts with its target's name, so a target named "marks: x" would make a real
+  // "not compared" error look like a marks-step error, which incomplete() ignores.
+  for (const name of ['marks: x', 'marks:x', 'Marks: x']) {
+    assert.throws(() => loadConfig(withConfig({ targets: [{ ...goodTarget, name }] })), /targets\[0\]\.name must not start with "marks:"/, name);
+  }
+  assert.equal(loadConfig(withConfig({ targets: [{ ...goodTarget, name: 'trademarks: x' }] })).targets[0].name, 'trademarks: x');
+  assert.equal(loadConfig(withConfig({ targets: [{ ...goodTarget, name: 'marks' }] })).targets[0].name, 'marks');
+  const schema = JSON.parse(readFileSync(new URL('./design-update.schema.json', import.meta.url), 'utf8'));
+  const re = new RegExp(schema.properties.targets.items.properties.name.not.pattern);
+  assert.ok(re.test('marks: x') && re.test('MARKS:x') && !re.test('trademarks: x'), 'the schema says the same');
+});
+
+check('post: a marks error never fails the check, whatever it quotes (followups 7)', () => {
+  const report = { ...sampleReport, errors: ['marks: base: @dataimago/brand is declared in apps/x: not compared/package.json but not installed'] };
+  assert.equal(incomplete(report), false);
+  const md = renderComment({ ...baseArgs, report });
+  assert.ok(!md.includes('Some pages could not be compared'), md);
+  assert.ok(md.includes('### Capture errors'), 'still listed');
+  assert.equal(incomplete({ ...sampleReport, errors: ['site/home: not compared (a side failed to render)'] }), true);
 });
 
 check('post: the artifact may carry the two marks images', () => {

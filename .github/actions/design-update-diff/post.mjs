@@ -50,6 +50,7 @@ const isRow = (r) => isObj(r);
 const validRoots = (v) => v === undefined || (Array.isArray(v) && v.length <= MAX_VERCEL_ROOTS && v.every(isVercelRoot));
 const MARK_STATES = ['changed', 'added', 'removed'];
 const MAX_MARK_ROWS = 500;
+const MAX_MARKS_MORE = 1_000_000;
 const isVersion = (v) => v === null || (typeof v === 'string' && v.length <= 80);
 const isMarkRef = (r) => isObj(r) && typeof r.slug === 'string' && SLUG.test(r.slug) && MARK_STATES.includes(r.state);
 /** report.marks (capture's captureMarks): absent, or exactly this shape. */
@@ -58,6 +59,8 @@ function validMarks(m) {
     Array.isArray(m.rows) && m.rows.length <= MAX_MARK_ROWS &&
     m.rows.every((r) => isMarkRef(r) && isObj(r.hoverLikeRest) && typeof r.hoverLikeRest.base === 'boolean' && typeof r.hoverLikeRest.head === 'boolean') &&
     Array.isArray(m.omitted) && m.omitted.length <= MAX_MARK_ROWS && m.omitted.every(isMarkRef) &&
+    (m.more === undefined || (isObj(m.more) && Object.keys(m.more).length === MARK_STATES.length &&
+      MARK_STATES.every((st) => Number.isInteger(m.more[st]) && m.more[st] >= 0 && m.more[st] <= MAX_MARKS_MORE))) &&
     typeof m.light === 'string' && PNG.test(m.light) && typeof m.dark === 'string' && PNG.test(m.dark));
 }
 function validReport(r) {
@@ -79,7 +82,9 @@ const MARK_LABEL = { changed: 'changed', added: 'new', removed: 'removed' };
 /** The daily marks section (spec 2026-12-18-design-update-marks-comparison). */
 function marksSection(m, img) {
   const all = [...m.rows, ...m.omitted];
-  const n = (st) => all.filter((r) => r.state === st).length;
+  // Past the listed ones, capture sends only a count per state.
+  const n = (st) => all.filter((r) => r.state === st).length + (m.more?.[st] ?? 0);
+  const more = MARK_STATES.reduce((t, st) => t + (m.more?.[st] ?? 0), 0);
   // The package name in code: a bare @org/team is GitHub's team-mention syntax.
   const out = [`### Daily marks (\`@dataimago/brand\` ${code(m.base ?? 'none', 80)} → ${code(m.head ?? 'none', 80)})`, '',
     `${n('changed')} changed, ${n('added')} added, ${n('removed')} removed. Navbar form; hover forced with motion allowed, frozen at each mark's duration.`, ''];
@@ -97,6 +102,7 @@ function marksSection(m, img) {
   if (m.omitted.length) {
     out.push("Not drawn (past the sheet's height):", '');
     for (const r of m.omitted) out.push(`- ${code(r.slug, 90)} (${MARK_LABEL[r.state]})`);
+    if (more) out.push(`- … and ${more} more, not listed`);
     out.push('');
   }
   return out;
@@ -114,10 +120,14 @@ function versionLine({ tag, sha, head }) {
   return `Compared with \`${t}\`${tree}.${h}`;
 }
 
-/** Report errors that left a page uncompared (build error, navigation failure, timeout). */
+/**
+ * Report errors that left a page uncompared (build error, navigation failure, timeout). The
+ * marks step's errors ("marks: …") never count: they can quote a consumer's own paths. No page
+ * error starts that way, because loadConfig refuses a target named "marks:…" (review of 467e3d8).
+ */
 const NOT_COMPARED = /: not compared\b/;
 export function incomplete(report) {
-  return validReport(report) && (report.errors ?? []).some((e) => typeof e === 'string' && NOT_COMPARED.test(e));
+  return validReport(report) && (report.errors ?? []).some((e) => typeof e === 'string' && !e.startsWith('marks: ') && NOT_COMPARED.test(e));
 }
 const MAX_TOP_ERRORS = 20;
 
