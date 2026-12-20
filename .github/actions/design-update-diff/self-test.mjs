@@ -15,10 +15,13 @@ import { parse, converter, differenceCiede2000 } from 'culori';
 import { parseColour, toOpaqueHex, deltaE2000, sameColour } from './lib/colour.mjs';
 import { diffStyles, DEFAULT_ELEMENTS } from './lib/style-diff.mjs';
 import { loadConfig, MAX_PAGES } from './lib/config.mjs';
-import { renderComment, prepareArtifact, post, hostImages, githubClient, makeGit, vetArtifact, vetPng, MARKER, actionTree, runPost } from './post.mjs';
+import { renderComment, prepareArtifact, post, hostImages, githubClient, makeGit, vetArtifact, vetPng, MARKER, actionTree, runPost, CAPS } from './post.mjs';
 import { execFileSync } from 'node:child_process';
 import { symlinkSync, readdirSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { runCapture, runCommand } from './capture.mjs';
+import { parseWorkspacePatterns, readWorkspacePatterns, expandWorkspaces } from './lib/workspaces.mjs';
+import { findBrand, readMarks, diffMarks, layoutRows, sheetHtml, cellName, MARKS, SLUG, PALETTE } from './lib/marks.mjs';
+import { brand, markSvg } from './fixtures/brand.mjs';
 
 let failed = 0;
 const pending = [];
@@ -165,6 +168,138 @@ check('style-diff: missing elements and props are reported', () => {
 });
 
 // ---- config.mjs ------------------------------------------------------------
+// ---- workspaces.mjs ----------------------------------------------------------
+check('workspaces: the parser and expander live in the action lib (one copy)', () => {
+  assert.deepEqual(parseWorkspacePatterns('packages:\n  - "apps/*"\n  - tools # c\n'), ['apps/*', 'tools']);
+  const d = mkdtempSync(join(tmpdir(), 'ws-')); mkdirSync(join(d, 'apps', 'hub'), { recursive: true }); mkdirSync(join(d, 'apps', 'node_modules'));
+  assert.deepEqual(expandWorkspaces(d, ['apps/*', '!apps/x']), ['apps/hub']);
+  assert.throws(() => expandWorkspaces(d, ['apps/**']), /unsupported or unsafe/);
+  assert.deepEqual(readWorkspacePatterns(join(d, 'pnpm-workspace.yaml')), []);
+});
+
+// ---- marks.mjs -------------------------------------------------------------------
+const mtmp = () => mkdtempSync(join(tmpdir(), 'marks-'));
+const sideMarks = (project) => { const f = findBrand(project); return f.state === 'found' ? readMarks(f.dir, project) : { version: null, marks: new Map(), errors: [], failed: new Set() }; };
+
+check('marks: rows are changed, added, removed, by slug; unchanged absent', () => {
+  const b = join(mtmp(), 'b'), h = join(mtmp(), 'h');
+  brand(b, { marks: [{ slug: 'a' }, { slug: 'b-same' }, { slug: 'c-gone' }, { slug: 'd' }] });
+  brand(h, { marks: [{ slug: 'e-new' }, { slug: 'd', durationMs: 900 }, { slug: 'b-same' }, { slug: 'a', css: '.sq{fill:red}' }] });
+  const rows = diffMarks(sideMarks(b).marks, sideMarks(h).marks);
+  assert.deepEqual(rows.map((r) => [r.slug, r.state]), [['a', 'changed'], ['d', 'changed'], ['e-new', 'added'], ['c-gone', 'removed']]);
+  assert.equal(rows[2].base, null); assert.equal(rows[3].head, null);
+  assert.equal(rows[0].head.svg, markSvg('a', { css: '.sq{fill:red}' }));
+});
+
+check('marks: a mark a side could not read is an error, not a change (review of 963d924)', () => {
+  const b = join(mtmp(), 'b'), h = join(mtmp(), 'h');
+  brand(b, { marks: [{ slug: 'kept' }, { slug: 'other' }] });
+  const hd = brand(h, { marks: [{ slug: 'kept' }, { slug: 'other', css: '.sq{fill:red}' }, { slug: 'fresh' }] });
+  rmSync(join(hd, 'dist', 'marks', 'dream-kept.navbar.svg'));
+  rmSync(join(hd, 'dist', 'marks', 'dream-fresh.navbar.svg'));
+  const bs = sideMarks(b), hs = sideMarks(h);
+  assert.deepEqual([...hs.failed].sort(), ['fresh', 'kept']);
+  assert.deepEqual(bs.failed, new Set());
+  const rows = diffMarks(bs.marks, hs.marks, new Set([...bs.failed, ...hs.failed]));
+  assert.deepEqual(rows.map((r) => [r.slug, r.state]), [['other', 'changed']], 'kept is not "removed", fresh is not hidden as unchanged');
+  assert.ok(hs.errors.some((e) => /^kept: its navbar SVG is missing/.test(e)) && hs.errors.some((e) => /^fresh: /.test(e)));
+});
+
+check('marks: no package is zero marks; declared but not installed is unresolved', () => {
+  const none = mtmp(); writeFileSync(join(none, 'package.json'), '{"name":"x","dependencies":{"left-pad":"1"}}');
+  assert.deepEqual(findBrand(none), { state: 'none' });
+  assert.deepEqual(findBrand(mtmp()), { state: 'none' }, 'no package.json at all');
+  const un = mtmp(); brand(un, { install: false });
+  assert.equal(findBrand(un).state, 'unresolved');
+  assert.equal(typeof findBrand(un).why, 'string');
+});
+
+check('marks: a pnpm-style symlinked install resolves', () => {
+  const p = mtmp(); brand(p, { pnpm: true, version: '0.1.0-alpha.14', marks: [{ slug: 'kogels-lamp' }] });
+  const f = findBrand(p);
+  assert.equal(f.state, 'found');
+  const r = readMarks(f.dir, p);
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.version, '0.1.0-alpha.14');
+  assert.deepEqual([...r.marks.keys()], ['kogels-lamp']);
+});
+
+check('marks: a workspace member\'s dependency is found', () => {
+  const p = mtmp();
+  writeFileSync(join(p, 'package.json'), '{"name":"root","private":true}');
+  writeFileSync(join(p, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n');
+  brand(join(p, 'apps', 'hub'), { marks: [{ slug: 'x' }] });
+  const f = findBrand(p);
+  assert.equal(f.state, 'found');
+  assert.equal(readMarks(f.dir, p).marks.size, 1);
+});
+
+check('marks: an unsupported workspace pattern is unresolved, not a throw', () => {
+  const p = mtmp();
+  writeFileSync(join(p, 'package.json'), '{"name":"root","private":true}');
+  writeFileSync(join(p, 'pnpm-workspace.yaml'), "packages: ['apps/**']\n");
+  const f = findBrand(p);
+  assert.equal(f.state, 'unresolved');
+  assert.match(f.why, /unsupported or unsafe/);
+});
+
+check('marks: escapes are refused', () => {
+  const evil = mtmp(); writeFileSync(join(evil, 'marks.json'), '[]'); writeFileSync(join(evil, 'x.svg'), '<svg/>');
+  const p = mtmp(); const dir = brand(p, { marks: [{ slug: 'ok' }, { slug: 'leak' }] });
+  rmSync(join(dir, 'dist', 'marks', 'dream-leak.navbar.svg'));
+  symlinkSync(join(evil, 'x.svg'), join(dir, 'dist', 'marks', 'dream-leak.navbar.svg'));
+  const r = readMarks(dir, p);
+  assert.deepEqual([...r.marks.keys()], ['ok']);
+  assert.ok(r.errors.some((e) => /^leak: .*outside the project/.test(e)), r.errors.join(';'));
+  rmSync(join(dir, 'dist', 'marks.json'));
+  symlinkSync(join(evil, 'marks.json'), join(dir, 'dist', 'marks.json'));
+  assert.throws(() => readMarks(dir, p), /outside the project/);
+});
+
+check('marks: caps and bad entries', () => {
+  const p = mtmp(); const dir = brand(p, { marks: [
+    { slug: 'big', svg: '<svg>' + 'x'.repeat(MARKS.svg) + '</svg>' },
+    { slug: 'Bad_Slug' }, { slug: 'wrong-id', navId: 'dream-other' }, { slug: 'neg', durationMs: -1 }, { slug: 'fine' }, { slug: 'fine' },
+  ] });
+  const r = readMarks(dir, p);
+  assert.deepEqual([...r.marks.keys()], ['fine']);
+  for (const re of [/^big: .*too large/, /^#1: /, /^wrong-id: .*navId/, /^neg: .*durationMs/, /^fine: .*twice/]) assert.ok(r.errors.some((e) => re.test(e)), `${re} in ${r.errors.join(';')}`);
+  writeFileSync(join(dir, 'dist', 'marks.json'), ' '.repeat(MARKS.json + 1));
+  assert.throws(() => readMarks(dir, p), /too large/);
+  const q = mtmp(); const d2 = brand(q, { exportsMarks: false, marks: [{ slug: 'z' }] });
+  assert.deepEqual(readMarks(d2, q), { version: '0.1.0-alpha.1', marks: new Map(), errors: [], failed: new Set() });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: '@dataimago/brand', version: 'v'.repeat(81), exports: { './marks.json': './dist/marks.json' } }));
+  writeFileSync(join(dir, 'dist', 'marks.json'), '[]');
+  assert.equal(readMarks(dir, p).version, null);
+  assert.ok(SLUG.test('a-material-the-wetted-arno-slab') && !SLUG.test('-x') && !SLUG.test('a'.repeat(82)));
+});
+
+check('marks: layoutRows overflows past maxHeight', () => {
+  const rows = Array.from({ length: 90 }, (_, i) => ({ slug: `m${String(i).padStart(2, '0')}`, state: 'added', base: null, head: {} }));
+  const { drawn, omitted } = layoutRows(rows, 8000);
+  assert.equal(drawn.length, 79);
+  assert.equal(omitted.length, 11);
+  assert.deepEqual(omitted[0], { slug: 'm79', state: 'added' });
+  assert.ok(MARKS.headerH + drawn.length * MARKS.rowH <= 8000);
+});
+
+check('marks: sheetHtml escapes srcdoc', () => {
+  const nasty = '<svg class="dg-dream-n-n"><style>.a{content:"&amp; </style>"}</style><text>"&</iframe><script>x</script></text></svg>';
+  const mk = (svg) => ({ slug: 'n', navId: 'dream-n', w: 48, navbarH: 37, durationMs: 300, svg });
+  const rows = [{ slug: 'n', state: 'changed', base: mk(nasty), head: mk(nasty) }, { slug: 'o', state: 'added', base: null, head: mk('<svg/>') }];
+  const light = sheetHtml(rows, 'light');
+  const docs = [...light.matchAll(/srcdoc="([^"]*)"/g)].map((m) => m[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+  assert.equal(docs.length, 6, 'changed row 4 cells, added row 2');
+  for (const d of docs.slice(0, 4)) assert.ok(d.includes(nasty), d);
+  assert.equal((light.match(/<iframe /g) ?? []).length, 6);
+  for (const n of [cellName(0, 'base', 'rest'), cellName(0, 'head', 'hover'), cellName(1, 'head', 'hover')]) assert.ok(light.includes(`name="${n}"`), n);
+  assert.ok(!light.includes(`name="${cellName(1, 'base', 'rest')}"`));
+  for (const c of Object.values(PALETTE.light)) assert.ok(light.includes(c), c);
+  assert.ok(sheetHtml(rows, 'dark').includes(PALETTE.dark.accent));
+  assert.ok(light.includes('id="hlr-0"') && light.includes('n (changed)') && light.includes('o (new)'));
+  assert.equal(cellName(3, 'base', 'hover'), 'm3-base-hover');
+});
+
 function withConfig(obj) {
   const dir = mkdtempSync(join(tmpdir(), 'dud-'));
   mkdirSync(join(dir, '.dataimago'));
@@ -726,6 +861,66 @@ check('post: the comment says what it measures and what it leaves out', () => {
   assert.ok(md.indexOf(scope) < md.indexOf('### '), 'the scope line comes before the first page');
   // nothing was measured: no scope line
   assert.ok(!renderComment({ ...baseArgs, report: null, error: 'x' }).includes('_Measured:'));
+});
+
+// ---- the daily marks section --------------------------------------------------------
+const OLD_SCOPE = '_Measured: computed styles of the listed elements and full-page screenshots, in light and dark, with reduced motion on. ' +
+  'Motion (transitions, smooth scrolling), hover and focus states, and elements not on the list are not compared; ' +
+  'the changelog in the PR description covers those._';
+const marksBlock = {
+  base: '0.1.0-alpha.10', head: '0.1.0-alpha.14',
+  rows: [
+    { slug: 'kogels-lamp', state: 'changed', hoverLikeRest: { base: false, head: true } },
+    { slug: 'arno-slab', state: 'added', hoverLikeRest: { base: false, head: false } },
+  ],
+  omitted: [{ slug: 'z', state: 'added' }],
+  light: 'marks-light.png', dark: 'marks-dark.png',
+};
+
+check('post: renders the daily marks section', () => {
+  const md = renderComment({ ...baseArgs, report: { ...sampleReport, marks: marksBlock } });
+  const at = md.indexOf('### Daily marks (`@dataimago/brand` `0.1.0-alpha.10` → `0.1.0-alpha.14`)');
+  assert.ok(!/(^|[^`])@dataimago\/brand/m.test(md), 'the package name is never a bare @mention (GitHub team syntax)');
+  assert.ok(at > md.indexOf('### `site` / `home`') && md.indexOf('### `site` / `home`') >= 0, md);
+  const sec = md.slice(at);
+  assert.ok(sec.includes("1 changed, 2 added, 0 removed. Navbar form; hover forced with motion allowed, frozen at each mark's duration."), sec);
+  const order = ['**light**', '![marks light](https://github.com/o/r/blob/abc123/marks-light.png?raw=true)', '**dark**', '![marks dark](https://github.com/o/r/blob/abc123/marks-dark.png?raw=true)',
+    'Hover looks like rest (the hover cell matches the rest cell):', '- `kogels-lamp` (head)', "Not drawn (past the sheet's height):", '- `z` (new)'];
+  let last = -1;
+  for (const o of order) { const i = sec.indexOf(o); assert.ok(i > last, `"${o}" missing or out of order:\n${sec}`); last = i; }
+  assert.ok(!sec.includes('`arno-slab` ('), 'a row with a drawn hover is not listed');
+  const none = renderComment({ ...baseArgs, report: { ...sampleReport, marks: { ...marksBlock, base: null } } });
+  assert.ok(none.includes('### Daily marks (`@dataimago/brand` `none` → `0.1.0-alpha.14`)'));
+});
+
+check('post: the scope line names the marks only when they are drawn', () => {
+  const line = (r) => renderComment({ ...baseArgs, report: r }).split('\n').find((l) => l.startsWith('_Measured:'));
+  assert.equal(line(sampleReport), OLD_SCOPE);
+  assert.equal(line({ ...sampleReport, marks: marksBlock }),
+    "_Measured: computed styles of the listed elements and full-page screenshots, in light and dark, with reduced motion on. Motion (transitions, smooth scrolling), hover and focus states, and elements not on the list are not compared (the daily marks are drawn separately, with hover forced and motion frozen at each mark's duration); the changelog in the PR description covers those._");
+});
+
+check('post: a malformed marks block is an unexpected shape', () => {
+  const row = marksBlock.rows[0];
+  const bad = [
+    { rows: [{ ...row, slug: 'a`|b' }] }, { rows: [{ ...row, state: 'gone' }] }, { rows: [{ ...row, hoverLikeRest: { base: 'yes' } }] },
+    { light: '../x.png' }, { rows: Array.from({ length: 501 }, () => row) }, { base: 'v'.repeat(81) }, { omitted: [{ slug: 'z', state: 'nope' }] }, { head: 3 },
+  ];
+  for (const b of bad) {
+    const md = renderComment({ ...baseArgs, report: { ...sampleReport, marks: { ...marksBlock, ...b } } });
+    assert.ok(md.includes('report.json has an unexpected shape'), JSON.stringify(b).slice(0, 80));
+  }
+  assert.ok(!renderComment({ ...baseArgs, report: { ...sampleReport, marks: marksBlock } }).includes('unexpected shape'));
+});
+
+check('post: the artifact may carry the two marks images', () => {
+  assert.equal(CAPS.count, 4 * MAX_PAGES + 10);
+  const d = mkdtempSync(join(tmpdir(), 'cap-'));
+  writeFileSync(join(d, 'report.json'), '{}');
+  for (let i = 0; i < CAPS.count; i++) writeFileSync(join(d, `p${i}.png`), PNG8);
+  assert.equal(vetArtifact(d).length, CAPS.count);
+  writeFileSync(join(d, 'one-more.png'), PNG8);
+  assert.throws(() => vetArtifact(d), /too many images/);
 });
 
 check('capture: a failed build reports the tail of stdout and stderr, skipping blank lines', async () => {

@@ -20,6 +20,7 @@ const MAX_COMMENT = 65536;
 const BUDGET = 60000;
 export const BOT = 'github-actions[bot]';
 import { MAX_PAGES, MAX_VERCEL_ROOTS, isVercelRoot } from './lib/config.mjs';
+import { SLUG } from './lib/marks.mjs';
 const PNG = /^[A-Za-z0-9._-]+\.png$/;
 const BRANCH = /^dataimago-design-update-shots\/[a-z0-9][a-z0-9-]*$/;
 
@@ -47,8 +48,20 @@ export function code(v, max = 300) {
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isRow = (r) => isObj(r);
 const validRoots = (v) => v === undefined || (Array.isArray(v) && v.length <= MAX_VERCEL_ROOTS && v.every(isVercelRoot));
+const MARK_STATES = ['changed', 'added', 'removed'];
+const MAX_MARK_ROWS = 500;
+const isVersion = (v) => v === null || (typeof v === 'string' && v.length <= 80);
+const isMarkRef = (r) => isObj(r) && typeof r.slug === 'string' && SLUG.test(r.slug) && MARK_STATES.includes(r.state);
+/** report.marks (capture's captureMarks): absent, or exactly this shape. */
+function validMarks(m) {
+  return m === undefined || (isObj(m) && isVersion(m.base) && isVersion(m.head) &&
+    Array.isArray(m.rows) && m.rows.length <= MAX_MARK_ROWS &&
+    m.rows.every((r) => isMarkRef(r) && isObj(r.hoverLikeRest) && typeof r.hoverLikeRest.base === 'boolean' && typeof r.hoverLikeRest.head === 'boolean') &&
+    Array.isArray(m.omitted) && m.omitted.length <= MAX_MARK_ROWS && m.omitted.every(isMarkRef) &&
+    typeof m.light === 'string' && PNG.test(m.light) && typeof m.dark === 'string' && PNG.test(m.dark));
+}
 function validReport(r) {
-  return isObj(r) && Array.isArray(r.targets) && (r.errors === undefined || Array.isArray(r.errors)) && validRoots(r.vercelRoots) &&
+  return isObj(r) && Array.isArray(r.targets) && (r.errors === undefined || Array.isArray(r.errors)) && validRoots(r.vercelRoots) && validMarks(r.marks) &&
     r.targets.every((t) => isObj(t) && (t.lightOnly === undefined || typeof t.lightOnly === 'boolean') && Array.isArray(t.pages) && t.pages.every((p) => isObj(p) &&
       (p.darkChanges === undefined || typeof p.darkChanges === 'boolean') &&
       (p.modes === undefined || (isObj(p.modes) && ['light', 'dark'].every((m) => p.modes[m] === undefined ||
@@ -56,9 +69,38 @@ function validReport(r) {
 }
 
 const HEX40 = /^[0-9a-f]{40}$/;
-const SCOPE = '_Measured: computed styles of the listed elements and full-page screenshots, in light and dark, with reduced motion on. ' +
-  'Motion (transitions, smooth scrolling), hover and focus states, and elements not on the list are not compared; ' +
-  'the changelog in the PR description covers those._';
+/** What the comment measures; it names the marks sheet only when one is drawn. */
+const scope = (marks) => '_Measured: computed styles of the listed elements and full-page screenshots, in light and dark, with reduced motion on. ' +
+  'Motion (transitions, smooth scrolling), hover and focus states, and elements not on the list are not compared' +
+  (marks ? " (the daily marks are drawn separately, with hover forced and motion frozen at each mark's duration)" : '') +
+  '; the changelog in the PR description covers those._';
+const MARK_LABEL = { changed: 'changed', added: 'new', removed: 'removed' };
+
+/** The daily marks section (spec 2026-12-18-design-update-marks-comparison). */
+function marksSection(m, img) {
+  const all = [...m.rows, ...m.omitted];
+  const n = (st) => all.filter((r) => r.state === st).length;
+  // The package name in code: a bare @org/team is GitHub's team-mention syntax.
+  const out = [`### Daily marks (\`@dataimago/brand\` ${code(m.base ?? 'none', 80)} → ${code(m.head ?? 'none', 80)})`, '',
+    `${n('changed')} changed, ${n('added')} added, ${n('removed')} removed. Navbar form; hover forced with motion allowed, frozen at each mark's duration.`, ''];
+  for (const mode of ['light', 'dark']) {
+    out.push(`**${mode}**`, '');
+    const u = img(m[mode]);
+    if (u) out.push(`![marks ${mode}](${u})`, '');
+  }
+  const flat = m.rows.filter((r) => r.hoverLikeRest.base || r.hoverLikeRest.head);
+  if (flat.length) {
+    out.push('Hover looks like rest (the hover cell matches the rest cell):', '');
+    for (const r of flat) out.push(`- ${code(r.slug, 90)} (${r.hoverLikeRest.base && r.hoverLikeRest.head ? 'base and head' : r.hoverLikeRest.base ? 'base' : 'head'})`);
+    out.push('');
+  }
+  if (m.omitted.length) {
+    out.push("Not drawn (past the sheet's height):", '');
+    for (const r of m.omitted) out.push(`- ${code(r.slug, 90)} (${MARK_LABEL[r.state]})`);
+    out.push('');
+  }
+  return out;
+}
 /**
  * "Compared with `<tag>` (tree `<12 hex>`). Head `<12 hex>`." The tree is the
  * git tree hash of the action directory that ran (actionTree); it maps back to
@@ -95,7 +137,7 @@ export function renderComment({ report, error, version, runUrl, images, notes = 
   }
   // What "no computed-style changes" covers (B3 pilot: #305's smooth scroll, gated on
   // prefers-reduced-motion: no-preference, read as no change).
-  const out = [...head, SCOPE, ''];
+  const out = [...head, scope(report.marks), ''];
   for (const n of notes) out.push(`> ⚠ ${n}`);
   if (notes.length) out.push('');
   const failing = incomplete(report);
@@ -134,6 +176,7 @@ export function renderComment({ report, error, version, runUrl, images, notes = 
     }
   }
   if (!any) out.push('No pages were compared.', '');
+  if (report.marks) out.push(...marksSection(report.marks, img));
   if (!failing && (report.errors ?? []).length) {
     out.push('### Capture errors', '');
     for (const e of report.errors) out.push(`- ${code(e, 500)}`);
@@ -189,7 +232,8 @@ export async function post({ client, repo, pr, body }) {
 // ---- artifact vetting ---------------------------------------------------------
 // The artifact comes from a job that ran consumer code: trust nothing in it.
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-export const CAPS = { png: 10 * 1024 * 1024, report: 5 * 1024 * 1024, count: 4 * MAX_PAGES + 8 };
+/** count: light and dark, base and head, per page; 8 spare; the two marks sheets. */
+export const CAPS = { png: 10 * 1024 * 1024, report: 5 * 1024 * 1024, count: 4 * MAX_PAGES + 10 };
 
 /** lstat + magic + size: a regular, non-symlink PNG file. Throws otherwise. */
 export function vetPng(dir, name) {

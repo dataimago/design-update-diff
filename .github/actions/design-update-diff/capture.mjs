@@ -5,6 +5,8 @@
  * configured pages in Chromium in light and dark, takes full-page screenshots
  * (bounded: SHOT; a page taller than SHOT.maxHeight is shot through a viewport
  * that high, at the viewport's width), snapshots computed styles and writes report.json plus PNGs.
+ * It then draws the daily marks that differ between the @dataimago/brand each side installed,
+ * at rest and with hover forced, on one light and one dark sheet (captureMarks).
  * When it cannot start (no usable design-update.json, no browser) it still
  * writes a report.json naming why, with every page "not compared".
  *
@@ -28,6 +30,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadConfig } from './lib/config.mjs';
 import { diffStyles, DEFAULT_ELEMENTS } from './lib/style-diff.mjs';
 import { toOpaqueHex } from './lib/colour.mjs';
+import { findBrand, readMarks, diffMarks, layoutRows, sheetHtml, cellName, MARKS } from './lib/marks.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const LIMITS = { nav: 30_000, step: 10_000, evaluate: 15_000, close: 10_000 };
@@ -364,8 +367,152 @@ async function captureSide(chromium, dir, config, selectorsFor, errors, side) {
   return results;
 }
 
-/** Report = { targets: [{ name, lightOnly?, pages: [{ name, modes: { light, dark }, darkNoEffect, darkChanges? }] }], errors, vercelRoots? }
- *  darkChanges (light-only targets only): whether dark mode changed the head render. */
+// ---- the daily marks ------------------------------------------------------------------
+/**
+ * Draw one mode's sheet of marks (lib/marks.mjs's sheetHtml) and screenshot it. The sheet is
+ * served from a temp dir by serveStatic, in a context confined like shoot()'s but with motion
+ * allowed. Hover is forced on each hover cell's root <svg> through CDP (CSS.forcePseudoState,
+ * DevTools' :hov switch); after two frames every animation in every cell is paused at its
+ * row's durationMs, so a looping hover shows one fixed frame, the same for base and head.
+ * hoverLikeRest[i][side]: that side's hover cell is pixel-identical to its rest cell.
+ */
+export async function drawSheet({ browser, drawn, mode, errors }) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ddiff-marks-')));
+  writeFileSync(join(dir, 'index.html'), sheetHtml(drawn, mode));
+  const srv = await serveStatic(dir);
+  const context = await browser.newContext({
+    colorScheme: mode, reducedMotion: 'no-preference', viewport: { width: 1000, height: 700 }, serviceWorkers: 'block',
+  });
+  try {
+    await confine(context, new URL(srv.base).origin);
+    await context.addInitScript(() => { for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'RTCIceTransport']) try { delete window[k]; } catch { /* keep going */ } });
+    const page = await context.newPage();
+    page.setDefaultTimeout(LIMITS.step);
+    await bounded(page.goto(srv.base, { waitUntil: 'load', timeout: LIMITS.nav }), LIMITS.nav + 2000, 'page.goto');
+    await ev(page, () => Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))]));
+    // Every cell on screen, so no frame is throttled as off-screen.
+    const height = await ev(page, () => document.documentElement.scrollHeight);
+    await bounded(page.setViewportSize({ width: 1000, height: Math.min(SHOT.maxHeight, Math.max(700, height)) }), LIMITS.step, 'page.setViewportSize');
+    const hoverCells = new Map();
+    drawn.forEach((row, i) => { for (const side of ['base', 'head']) if (row[side]) hoverCells.set(cellName(i, side, 'hover'), { slug: row.slug, side }); });
+    const cdp = await bounded(context.newCDPSession(page), LIMITS.step, 'newCDPSession');
+    const send = (m, a) => bounded(cdp.send(m, a), LIMITS.evaluate, m);
+    await send('DOM.enable');
+    await send('CSS.enable');
+    const { root } = await send('DOM.getDocument', { depth: -1, pierce: true });
+    const forced = new Set();
+    const firstSvg = (n) => (n.localName === 'svg' ? n : (n.children ?? []).reduce((f, c) => f ?? firstSvg(c), null));
+    const walk = async (n) => {
+      if (n.localName === 'iframe') {
+        const at = n.attributes ?? [];
+        const name = at[at.indexOf('name') + 1];
+        const svg = at.includes('name') && hoverCells.has(name) && n.contentDocument ? firstSvg(n.contentDocument) : null;
+        if (svg) {
+          try { await send('CSS.forcePseudoState', { nodeId: svg.nodeId, forcedPseudoClasses: ['hover'] }); forced.add(name); } catch { /* reported below */ }
+        }
+        return;
+      }
+      for (const c of n.children ?? []) await walk(c);
+    };
+    await walk(root);
+    for (const [name, { slug, side }] of hoverCells) if (!forced.has(name)) errors.push(`marks: ${slug} (${side}): hover could not be forced; its hover cell may show the rest pose`);
+    const durations = Object.fromEntries(drawn.flatMap((row, i) => ['base', 'head'].flatMap((side) => ['rest', 'hover'].map((pose) => [cellName(i, side, pose), row[side]?.durationMs ?? 0]))));
+    const rects = await ev(page, async (dur) => {
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      const out = {};
+      for (const f of document.querySelectorAll('iframe')) {
+        for (const a of f.contentDocument?.getAnimations() ?? []) { a.pause(); a.currentTime = dur[f.name] ?? 0; }
+        const r = f.getBoundingClientRect();
+        out[f.name] = { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height };
+      }
+      await new Promise(requestAnimationFrame);
+      return out;
+    }, durations);
+    // One shot of the frozen cells, compared region by region on a canvas in the page itself.
+    const frozen = await screenshot(page, errors, `marks ${mode}`);
+    const pairs = drawn.flatMap((row, i) => ['base', 'head'].filter((side) => row[side]).map((side) => [i, side, rects[cellName(i, side, 'rest')], rects[cellName(i, side, 'hover')]]));
+    const same = await ev(page, async ([b64, pairs]) => {
+      const img = new Image(); img.src = `data:image/png;base64,${b64}`; await img.decode();
+      const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+      const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0);
+      const px = (r) => g.getImageData(Math.round(r.x), Math.round(r.y), Math.max(1, Math.round(r.width)), Math.max(1, Math.round(r.height))).data;
+      return pairs.map(([, , rest, hover]) => { const a = px(rest), b = px(hover); return a.length === b.length && a.every((v, k) => v === b[k]); });
+    }, [frozen.toString('base64'), pairs]);
+    const hoverLikeRest = drawn.map(() => ({ base: false, head: false }));
+    pairs.forEach(([i, side], k) => { hoverLikeRest[i][side] = same[k]; });
+    const labels = await ev(page, (flags) => [...document.querySelectorAll('.hlr')].map((el, i) => {
+      if (flags[i].base || flags[i].head) el.textContent = 'hover looks like rest';
+      return el.textContent;
+    }), hoverLikeRest);
+    const png = labels.some(Boolean) ? await screenshot(page, errors, `marks ${mode}`) : frozen;
+    return { png, hoverLikeRest, rects, labels };
+  } finally {
+    await bounded(context.close(), LIMITS.close, 'context.close').catch(() => {});
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The marks step: each side's @dataimago/brand, the marks that differ, a light and a dark sheet.
+ * Returns report.marks, or undefined when nothing differs or the step failed. It never fails the
+ * check by itself: its errors start "marks: " and never say "not compared". Bounded by `deadline`.
+ */
+export async function captureMarks({ chromium, baseDir, headDir, outDir, errors, deadline = MARKS.deadline }) {
+  const sides = {};
+  for (const [side, dir] of [['base', baseDir], ['head', headDir]]) {
+    let f;
+    // findBrand converts what it expects; anything else (a file vanishing mid-lookup) is one error too.
+    try { f = findBrand(dir); } catch (e) { f = { state: 'unresolved', why: String(e?.message ?? e).split('\n')[0] }; }
+    if (f.state === 'unresolved') { errors.push(`marks: ${side}: @dataimago/brand is declared but does not resolve (${f.why})`); return undefined; }
+    if (f.state === 'none') { sides[side] = { version: null, marks: new Map(), failed: new Set() }; continue; }
+    try {
+      const r = readMarks(f.dir, dir);
+      for (const e of r.errors) errors.push(`marks: ${side} ${e}`);
+      sides[side] = r;
+    } catch (e) {
+      errors.push(`marks: ${side}: ${String(e.message).split('\n')[0]}`);
+      return undefined;
+    }
+  }
+  const rows = diffMarks(sides.base.marks, sides.head.marks, new Set([...sides.base.failed, ...sides.head.failed]));
+  if (!rows.length) return undefined;
+  const { drawn, omitted } = layoutRows(rows, SHOT.maxHeight);
+  let browser = null, timedOut = false, timer;
+  const expired = new Promise((_, rej) => { timer = setTimeout(() => { timedOut = true; browser?.close().catch(() => {}); rej(new Error('deadline')); }, deadline); });
+  expired.catch(() => {});
+  try {
+    const shots = await Promise.race([expired, (async () => {
+      const b = await chromium.launch({ headless: true, timeout: LIMITS.nav });
+      browser = b;
+      if (timedOut) throw new Error('deadline');
+      const light = await drawSheet({ browser: b, drawn, mode: 'light', errors });
+      const dark = await drawSheet({ browser: b, drawn, mode: 'dark', errors });
+      return { light, dark };
+    })()]);
+    writeFileSync(join(outDir, 'marks-light.png'), shots.light.png);
+    writeFileSync(join(outDir, 'marks-dark.png'), shots.dark.png);
+    return {
+      base: sides.base.version, head: sides.head.version,
+      rows: drawn.map((r, i) => ({ slug: r.slug, state: r.state, hoverLikeRest: {
+        base: shots.light.hoverLikeRest[i].base || shots.dark.hoverLikeRest[i].base,
+        head: shots.light.hoverLikeRest[i].head || shots.dark.hoverLikeRest[i].head,
+      } })),
+      omitted, light: 'marks-light.png', dark: 'marks-dark.png',
+    };
+  } catch (e) {
+    errors.push(timedOut ? `marks: the marks step passed its ${deadline / 1000} s deadline; the marks are not shown` : `marks: ${String(e.message).split('\n')[0]}`);
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+    if (browser) await bounded(browser.close(), LIMITS.close, 'browser.close').catch(() => {});
+  }
+}
+
+/** Report = { targets: [{ name, lightOnly?, pages: [{ name, modes: { light, dark }, darkNoEffect, darkChanges? }] }], errors, vercelRoots?, marks? }
+ *  darkChanges (light-only targets only): whether dark mode changed the head render.
+ *  marks: the daily marks that differ between the two sides' @dataimago/brand (captureMarks). */
 export async function capture({ baseDir, headDir, config, baseConfig = config, outDir, chromium }) {
   mkdirSync(outDir, { recursive: true });
   const errors = [];
@@ -395,6 +542,8 @@ export async function capture({ baseDir, headDir, config, baseConfig = config, o
     }).filter(Boolean);
     report.targets.push({ name: t.name, ...(t.lightOnly ? { lightOnly: true } : {}), pages });
   });
+  const marks = await captureMarks({ chromium, baseDir, headDir, outDir, errors });
+  if (marks) report.marks = marks;
   writeFileSync(join(outDir, 'report.json'), JSON.stringify(report, null, 2));
   return report;
 }
@@ -729,6 +878,157 @@ window.quartoToggleColorScheme=()=>{document.body.classList.add('quarto-dark');s
       assert.equal(await page.evaluate(() => document.getElementById('v').getBoundingClientRect().height), 700);
     } finally { await browser.close(); }
   });
+
+  // ---- the daily marks (spec 2026-12-18-design-update-marks-comparison) -------------------
+  const { brand, markSvg } = await import('./fixtures/brand.mjs');
+  const { incomplete } = await import('./post.mjs');
+  const NOT_COMPARED = /: not compared\b/;
+  const decoder = await chromium.launch({ headless: true });
+  const dpage = await decoder.newPage();
+  /** The pixels of `rect` in `png` (CSS px = device px here), decoded on a canvas. */
+  const crop = (png, r) => dpage.evaluate(async ([b64, x, y, w, h]) => {
+    const img = new Image(); img.src = `data:image/png;base64,${b64}`; await img.decode();
+    const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+    const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+    return Array.from(g.getImageData(x, y, w, h).data);
+  }, [png.toString('base64'), Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]);
+  const pixel = async (png, r) => (await crop(png, { x: r.x + r.width / 2, y: r.y + r.height / 2, width: 1, height: 1 })).slice(0, 3);
+  const near = (got, want, what) => assert.ok(got.every((v, i) => Math.abs(v - want[i]) <= 2), `${what}: got ${got}, want ${want}`);
+  const mark = (slug, opts = {}) => ({ slug, navId: `dream-${slug}`, w: 48, navbarH: 37, durationMs: opts.durationMs ?? 300, svg: markSvg(slug, opts) });
+  const RECT = '<rect class="sq" x="0" y="0" width="48" height="37"/>';
+  const HOVER = '.sq{fill:#ff0000} @media (prefers-reduced-motion: no-preference){.sq{transition:fill 200ms}} svg:hover .sq{fill:#0000ff}';
+  const changed = (slug, opts) => ({ slug, state: 'changed', base: mark(slug, opts), head: mark(slug, { ...opts, body: (opts.body ?? RECT) + '<!--head-->' }) });
+  const sheet = async (drawn, mode = 'light') => {
+    const b = await chromium.launch({ headless: true });
+    try { const errors = []; const r = await drawSheet({ browser: b, drawn, mode, errors }); return { ...r, errors }; } finally { await b.close(); }
+  };
+
+  await check('marks: the hover pose is drawn', async () => {
+    const s = await sheet([changed('h', { css: HOVER })]);
+    assert.deepEqual(s.errors, []);
+    near(await pixel(s.png, s.rects[cellName(0, 'head', 'hover')]), [0, 0, 255], 'head hover');
+    near(await pixel(s.png, s.rects[cellName(0, 'head', 'rest')]), [255, 0, 0], 'head rest');
+    near(await pixel(s.png, s.rects[cellName(0, 'base', 'hover')]), [0, 0, 255], 'base hover');
+  });
+
+  await check('marks: a loop is frozen', async () => {
+    const css = '@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}} .sq{fill:#141410;transform-box:fill-box;transform-origin:center} svg:hover .sq{animation:spin 1s linear infinite}';
+    const row = changed('loop', { css, body: '<rect class="sq" x="9" y="14" width="30" height="9"/>', durationMs: 250 });
+    const one = await sheet([row]), two = await sheet([row]);
+    const bh = await crop(one.png, one.rects[cellName(0, 'base', 'hover')]);
+    assert.deepEqual(bh, await crop(one.png, one.rects[cellName(0, 'head', 'hover')]), 'base and head hover draw the same frame');
+    assert.deepEqual(bh, await crop(two.png, two.rects[cellName(0, 'base', 'hover')]), 'the same frame on a second run');
+    assert.notDeepEqual(bh, await crop(one.png, one.rects[cellName(0, 'base', 'rest')]), 'the frozen frame is a turned pose, not the rest pose');
+  });
+
+  await check('marks: hover looks like rest', async () => {
+    const s = await sheet([changed('still', {}), changed('h', { css: HOVER })]);
+    assert.deepEqual(s.hoverLikeRest, [{ base: true, head: true }, { base: false, head: false }]);
+    assert.deepEqual(s.labels, ['hover looks like rest', '']);
+  });
+
+  await check('marks: the accent', async () => {
+    const row = { slug: 'acc', state: 'added', base: null, head: mark('acc', { css: '.sq{fill:var(--color-interactive-accent, #1f618d)}' }) };
+    const l = await sheet([row], 'light'), d = await sheet([row], 'dark');
+    near(await pixel(l.png, l.rects[cellName(0, 'head', 'rest')]), [31, 97, 141], 'light accent');
+    near(await pixel(d.png, d.rects[cellName(0, 'head', 'rest')]), [52, 152, 219], 'dark accent');
+    assert.equal(l.rects[cellName(0, 'base', 'rest')], undefined, 'an added mark has no base cells');
+  });
+
+  await check('marks: no clash', async () => {
+    const fill = (c) => `.sq:where(.dg-dream-x-n, .dg-dream-x-n *){fill:${c}}`;
+    const s = await sheet([{ slug: 'x', state: 'changed', base: mark('x', { css: fill('#ff0000') }), head: mark('x', { css: fill('#00ff00') }) }]);
+    near(await pixel(s.png, s.rects[cellName(0, 'base', 'rest')]), [255, 0, 0], 'base keeps its own fill');
+    near(await pixel(s.png, s.rects[cellName(0, 'head', 'rest')]), [0, 255, 0], 'head keeps its own fill');
+  });
+
+  await check('marks: light and dark', async () => {
+    const row = { slug: 'ink', state: 'added', base: null, head: mark('ink', { body: '<rect x="0" y="0" width="48" height="37" style="fill:currentColor"/>' }) };
+    const l = await sheet([row], 'light'), d = await sheet([row], 'dark');
+    near(await pixel(l.png, l.rects[cellName(0, 'head', 'rest')]), [20, 20, 16], 'light ink');
+    near(await pixel(d.png, d.rects[cellName(0, 'head', 'rest')]), [237, 237, 235], 'dark ink');
+  });
+
+  await check('marks: a script inside a mark cannot reach the sheet', async () => {
+    // Review of ddc63e5: a srcdoc cell runs scripts in the sheet's own realm, so one mark could
+    // fake the hover-like-rest compare (or the freeze) for every cell. Cells are sandboxed.
+    const tamper = '<script>try{parent.Uint8ClampedArray.prototype.every=()=>true;parent.Animation.prototype.pause=()=>{}}catch(e){}</script>';
+    const row = { slug: 't', state: 'changed', base: mark('t', { css: HOVER }), head: mark('t', { css: HOVER, body: RECT + tamper }) };
+    const s = await sheet([row]);
+    assert.deepEqual(s.hoverLikeRest, [{ base: false, head: false }]);
+    near(await pixel(s.png, s.rects[cellName(0, 'head', 'hover')]), [0, 0, 255], 'head hover still forced');
+  });
+
+  await check('marks: through capture()', async () => {
+    const b = project('site-base'), h = project('site-head');
+    brand(b, { version: '0.1.0-alpha.10', marks: [{ slug: 'a' }, { slug: 'gone' }, { slug: 'same' }] });
+    brand(h, { version: '0.1.0-alpha.14', marks: [{ slug: 'a', css: HOVER }, { slug: 'new' }, { slug: 'same' }] });
+    const out = join(tmp, 'out-marks');
+    const rep = await capture({ baseDir: b, headDir: h, config: mk(), outDir: out, chromium });
+    assert.deepEqual(rep.errors, []);
+    assert.equal(rep.marks.base, '0.1.0-alpha.10'); assert.equal(rep.marks.head, '0.1.0-alpha.14');
+    assert.deepEqual(rep.marks.rows.map((r) => [r.slug, r.state]), [['a', 'changed'], ['new', 'added'], ['gone', 'removed']]);
+    assert.deepEqual(rep.marks.rows[0].hoverLikeRest, { base: true, head: false });
+    assert.deepEqual(rep.marks.rows[1].hoverLikeRest, { base: false, head: true });
+    assert.deepEqual(rep.marks.omitted, []);
+    assert.deepEqual([rep.marks.light, rep.marks.dark], ['marks-light.png', 'marks-dark.png']);
+    for (const f of ['marks-light.png', 'marks-dark.png']) assert.ok(existsSync(join(out, f)), f);
+    assert.deepEqual(JSON.parse(readFileSync(join(out, 'report.json'), 'utf8')).marks, rep.marks);
+    assert.equal(incomplete(rep), false);
+  });
+
+  await check('marks: none differ / no package / only head / unresolved / unreadable', async () => {
+    const run = async (setup) => {
+      const b = join(mkdtempSync(join(tmp, 'mk-')), 'b'), h = join(mkdtempSync(join(tmp, 'mk-')), 'h'), out = mkdtempSync(join(tmp, 'mo-'));
+      mkdirSync(b); mkdirSync(h); setup(b, h);
+      const errors = [];
+      const marks = await captureMarks({ chromium, baseDir: b, headDir: h, outDir: out, errors });
+      for (const e of errors) assert.ok(!NOT_COMPARED.test(e) && e.startsWith('marks: '), e);
+      return { marks, errors, files: readdirSync(out) };
+    };
+    const same = [{ slug: 'a' }, { slug: 'b' }];
+    let r = await run((b, h) => { brand(b, { marks: same }); brand(h, { marks: same }); });
+    assert.deepEqual([r.marks, r.errors, r.files], [undefined, [], []], 'none differ');
+    r = await run(() => {});
+    assert.deepEqual([r.marks, r.errors], [undefined, []], 'no package on either side');
+    r = await run((b, h) => brand(h, { marks: same }));
+    assert.deepEqual(r.errors, []);
+    assert.deepEqual(r.marks.rows.map((x) => [x.slug, x.state]), [['a', 'added'], ['b', 'added']], 'only head has it');
+    assert.equal(r.marks.base, null);
+    r = await run((b, h) => { brand(b, { install: false }); brand(h, { marks: same }); });
+    assert.equal(r.marks, undefined);
+    assert.equal(r.errors.length, 1); assert.match(r.errors[0], /^marks: base: .*does not resolve/);
+    r = await run((b, h) => { brand(b, { marks: same }); writeFileSync(join(brand(h, { marks: same }), 'dist', 'marks.json'), '{'); });
+    assert.equal(r.marks, undefined);
+    assert.equal(r.errors.length, 1); assert.match(r.errors[0], /^marks: head: /);
+  });
+
+  await check('marks: the deadline', async () => {
+    const b = join(tmp, 'dl-b'), h = join(tmp, 'dl-h');
+    brand(b, { marks: [{ slug: 'a' }] }); brand(h, { marks: [{ slug: 'a', css: HOVER }] });
+    const errors = []; const t0 = Date.now();
+    const marks = await captureMarks({ chromium, baseDir: b, headDir: h, outDir: mkdtempSync(join(tmp, 'dl-o-')), errors, deadline: 1 });
+    assert.equal(marks, undefined);
+    assert.deepEqual(errors, ['marks: the marks step passed its 0.001 s deadline; the marks are not shown']);
+    assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0}ms`);
+  });
+
+  await check('marks: 90 changed marks draw under the deadline and overflow to omitted', async () => {
+    const b = join(tmp, 'many-b'), h = join(tmp, 'many-h'), out = mkdtempSync(join(tmp, 'many-o-'));
+    const slugs = Array.from({ length: 90 }, (_, i) => `mark-${String(i).padStart(2, '0')}`);
+    brand(b, { marks: slugs.map((slug) => ({ slug, css: HOVER })) });
+    brand(h, { marks: slugs.map((slug) => ({ slug, css: HOVER, body: RECT + '<!--rescoped-->' })) });
+    const errors = []; const t0 = Date.now();
+    const marks = await captureMarks({ chromium, baseDir: b, headDir: h, outDir: out, errors });
+    const took = Date.now() - t0;
+    assert.deepEqual(errors, []);
+    assert.equal(marks.rows.length, 79); assert.equal(marks.omitted.length, 11);
+    assert.deepEqual(marks.omitted[0], { slug: 'mark-79', state: 'changed' });
+    for (const f of [marks.light, marks.dark]) assert.ok(readFileSync(join(out, f)).readUInt32BE(20) <= SHOT.maxHeight, f);
+    assert.ok(took < MARKS.deadline, `took ${took}ms`);
+    console.log(`    (90 marks: ${took} ms)`);
+  });
+  await decoder.close();
 
   rmSync(tmp, { recursive: true, force: true });
   if (failed) { console.error(`\n✗ design-update-diff capture self-test: ${failed} failed`); process.exit(1); }
