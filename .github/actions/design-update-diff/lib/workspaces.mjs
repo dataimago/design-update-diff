@@ -6,15 +6,25 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { safeRead } from './safe-read.mjs';
 
 const norm = (p) => path.posix.normalize(p).replace(/\/+$/, '') || '.';
 /** True when `full` is `base` or inside it. */
 const contained = (base, full) => full === base || full.startsWith(base + path.sep);
 const isFile = (f) => fs.existsSync(f) && fs.statSync(f).isFile();
+const WORKSPACE_CAP = 64 * 1024;
 
-/** Minimal `packages:` list parser for pnpm-workspace.yaml (block or inline list). */
-export function readWorkspacePatterns(file) {
-  return isFile(file) ? parseWorkspacePatterns(fs.readFileSync(file, 'utf8')) : [];
+/**
+ * Minimal `packages:` list parser for pnpm-workspace.yaml (block or inline list). With `root`
+ * (the marks step, reading an untrusted checkout), it is read like the package's own files
+ * (safe-read.mjs): inside the project, at most 64 KB, one descriptor; tools/design-update reads
+ * its own clones without one.
+ */
+export function readWorkspacePatterns(file, root) {
+  if (root === undefined) return isFile(file) ? parseWorkspacePatterns(fs.readFileSync(file, 'utf8')) : [];
+  if (!fs.existsSync(file)) return [];
+  // One descriptor, like the package's own files (review of ac85f06): a FIFO is refused, never read.
+  return parseWorkspacePatterns(safeRead(fs.realpathSync(root), file, WORKSPACE_CAP, path.basename(file)));
 }
 
 /** The `packages:` list of a pnpm-workspace.yaml's text (block or inline form). coverage.mjs reads it too. */

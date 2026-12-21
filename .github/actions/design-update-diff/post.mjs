@@ -57,7 +57,8 @@ const isMarkRef = (r) => isObj(r) && typeof r.slug === 'string' && SLUG.test(r.s
 function validMarks(m) {
   return m === undefined || (isObj(m) && isVersion(m.base) && isVersion(m.head) &&
     Array.isArray(m.rows) && m.rows.length <= MAX_MARK_ROWS &&
-    m.rows.every((r) => isMarkRef(r) && isObj(r.hoverLikeRest) && typeof r.hoverLikeRest.base === 'boolean' && typeof r.hoverLikeRest.head === 'boolean') &&
+    m.rows.every((r) => isMarkRef(r) && isObj(r.hoverLikeRest) && Object.keys(r.hoverLikeRest).length === 2 &&
+      ['light', 'dark'].every((md) => isObj(r.hoverLikeRest[md]) && typeof r.hoverLikeRest[md].base === 'boolean' && typeof r.hoverLikeRest[md].head === 'boolean')) &&
     Array.isArray(m.omitted) && m.omitted.length <= MAX_MARK_ROWS && m.omitted.every(isMarkRef) &&
     (m.more === undefined || (isObj(m.more) && Object.keys(m.more).length === MARK_STATES.length &&
       MARK_STATES.every((st) => Number.isInteger(m.more[st]) && m.more[st] >= 0 && m.more[st] <= MAX_MARKS_MORE))) &&
@@ -93,10 +94,20 @@ function marksSection(m, img) {
     const u = img(m[mode]);
     if (u) out.push(`![marks ${mode}](${u})`, '');
   }
-  const flat = m.rows.filter((r) => r.hoverLikeRest.base || r.hoverLikeRest.head);
+  // Each sheet labels its own mode, so a flag seen on one sheet only names that mode.
+  const flags = (r) => {
+    const modes = (side) => ['light', 'dark'].filter((md) => r.hoverLikeRest[md][side]);
+    const parts = ['base', 'head'].map((side) => [side, modes(side)]).filter(([, ms]) => ms.length);
+    const where = (ms) => (ms.length === 1 ? ` in ${ms[0]}` : '');
+    if (parts.length === 2 && parts[0][1].join() === parts[1][1].join()) return `base and head${where(parts[0][1])}`;
+    // The sides differ (review of ac85f06): each names its own modes, so none is read as the other's.
+    if (parts.length === 2) return parts.map(([side, ms]) => `${side} in ${ms.join(' and ')}`).join(', ');
+    return parts.map(([side, ms]) => side + where(ms)).join(' and ');
+  };
+  const flat = m.rows.filter((r) => flags(r));
   if (flat.length) {
-    out.push('Hover looks like rest (the hover cell matches the rest cell):', '');
-    for (const r of flat) out.push(`- ${code(r.slug, 90)} (${r.hoverLikeRest.base && r.hoverLikeRest.head ? 'base and head' : r.hoverLikeRest.base ? 'base' : 'head'})`);
+    out.push('Hover looks like rest (the hover cell matches the rest cell, on both sheets unless one is named):', '');
+    for (const r of flat) out.push(`- ${code(r.slug, 90)} (${flags(r)})`);
     out.push('');
   }
   if (m.omitted.length) {

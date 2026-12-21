@@ -7,10 +7,11 @@
  * untrusted: every file must realpath inside the side's project and is size-capped before it
  * is read, and a bad entry is an error for that mark, never a crash.
  */
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, relative, sep } from 'node:path';
 import { readWorkspacePatterns, expandWorkspaces } from './workspaces.mjs';
+import { safeRead } from './safe-read.mjs';
 
 /** omitted: post accepts at most 500 listed past the sheet; the rest are only counted. */
 export const MARKS = { json: 512 * 1024, svg: 256 * 1024, rowH: 100, headerH: 40, deadline: 60_000, omitted: 500 };
@@ -25,17 +26,6 @@ const FIELDS = ['dependencies', 'devDependencies', 'peerDependencies', 'optional
 const PKG_JSON_CAP = 64 * 1024;
 
 const inside = (root, real) => real === root || real.startsWith(root + sep);
-
-/** Read `file` only if it realpaths inside `root` and is a regular file of at most `cap` bytes. */
-function safeRead(root, file, cap, what) {
-  let real;
-  try { real = realpathSync(file); } catch { throw new Error(`${what} is missing`); }
-  if (!inside(root, real)) throw new Error(`${what} resolves outside the project`);
-  const st = statSync(real);
-  if (!st.isFile()) throw new Error(`${what} is not a file`);
-  if (st.size > cap) throw new Error(`${what} is too large (${st.size} bytes; at most ${cap})`);
-  return readFileSync(real, 'utf8');
-}
 
 /**
  * Which brand package this project installed. 'none': no manifest (root or pnpm workspace
@@ -61,7 +51,7 @@ export function findBrand(projectDir) {
       const cand = join(p, ...PKG.split('/'));
       if (!existsSync(join(cand, 'package.json'))) continue;
       const real = realpathSync(cand);
-      if (!inside(root, real)) return { state: 'unresolved', why: 'resolves outside the project' };
+      if (!inside(root, real)) return { state: 'unresolved', why: "resolves outside the project, which the marks step does not read (pnpm's global virtual store installs packages there)" };
       return { state: 'found', dir: real };
     }
     return null;
@@ -69,7 +59,7 @@ export function findBrand(projectDir) {
   const atRoot = look('.');
   if (atRoot) return atRoot;
   let members;
-  try { members = expandWorkspaces(root, readWorkspacePatterns(join(root, 'pnpm-workspace.yaml'))); } catch (e) {
+  try { members = expandWorkspaces(root, readWorkspacePatterns(join(root, 'pnpm-workspace.yaml'), root)); } catch (e) {
     return { state: 'unresolved', why: declared
       ? `is declared in ${declared} but not installed there, and the workspace members could not be looked at (${e.message})`
       : `could not be looked for in the workspace members (${e.message})` };

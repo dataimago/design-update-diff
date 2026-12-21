@@ -399,6 +399,11 @@ export async function drawSheet({ browser, drawn, mode, errors }) {
     const send = (m, a) => bounded(cdp.send(m, a), LIMITS.evaluate, m);
     await send('DOM.enable');
     await send('CSS.enable');
+    // Stop the page's animation clock (every frame's timeline) before any hover is forced: cells are
+    // forced one at a time, so a finite animation that does not fill could otherwise end before the
+    // freeze below and leave its cell at rest. The freeze sets each animation's time explicitly.
+    await send('Animation.enable');
+    await send('Animation.setPlaybackRate', { playbackRate: 0 });
     const { root } = await send('DOM.getDocument', { depth: -1, pierce: true });
     const forced = new Set();
     const firstSvg = (n) => (n.localName === 'svg' ? n : (n.children ?? []).reduce((f, c) => f ?? firstSvg(c), null));
@@ -459,7 +464,7 @@ export async function drawSheet({ browser, drawn, mode, errors }) {
  * Returns report.marks, or undefined when nothing differs or the step failed. It never fails the
  * check by itself: its errors start "marks: " and never say "not compared". Bounded by `deadline`.
  */
-export async function captureMarks({ chromium, baseDir, headDir, outDir, errors, deadline = MARKS.deadline }) {
+export async function captureMarks({ chromium, baseDir, headDir, outDir, errors, deadline = MARKS.deadline, draw = drawSheet }) {
   const sides = {};
   for (const [side, dir] of [['base', baseDir], ['head', headDir]]) {
     let f;
@@ -482,22 +487,28 @@ export async function captureMarks({ chromium, baseDir, headDir, outDir, errors,
   let browser = null, timedOut = false, timer;
   const expired = new Promise((_, rej) => { timer = setTimeout(() => { timedOut = true; browser?.close().catch(() => {}); rej(new Error('deadline')); }, deadline); });
   expired.catch(() => {});
+  // The sheets' own errors are kept only if the step finishes: past the deadline, a sheet still
+  // running is abandoned, and what it reports afterwards would sit beside the deadline error.
+  const sheetErrors = [];
   try {
     const shots = await Promise.race([expired, (async () => {
       const b = await chromium.launch({ headless: true, timeout: LIMITS.nav });
       browser = b;
-      if (timedOut) throw new Error('deadline');
-      const light = await drawSheet({ browser: b, drawn, mode: 'light', errors });
-      const dark = await drawSheet({ browser: b, drawn, mode: 'dark', errors });
+      // A launch that resolves after the deadline: the finally below has already run with no
+      // browser to close, so this one is closed here.
+      if (timedOut) { await bounded(b.close(), LIMITS.close, 'browser.close').catch(() => {}); throw new Error('deadline'); }
+      const light = await draw({ browser: b, drawn, mode: 'light', errors: sheetErrors });
+      const dark = await draw({ browser: b, drawn, mode: 'dark', errors: sheetErrors });
       return { light, dark };
     })()]);
+    errors.push(...sheetErrors);
     writeFileSync(join(outDir, 'marks-light.png'), shots.light.png);
     writeFileSync(join(outDir, 'marks-dark.png'), shots.dark.png);
     return {
       base: sides.base.version, head: sides.head.version,
+      // Per mode: each sheet labels only its own mode's flags, and the comment names the mode.
       rows: drawn.map((r, i) => ({ slug: r.slug, state: r.state, hoverLikeRest: {
-        base: shots.light.hoverLikeRest[i].base || shots.dark.hoverLikeRest[i].base,
-        head: shots.light.hoverLikeRest[i].head || shots.dark.hoverLikeRest[i].head,
+        light: { ...shots.light.hoverLikeRest[i] }, dark: { ...shots.dark.hoverLikeRest[i] },
       } })),
       omitted, more, light: 'marks-light.png', dark: 'marks-dark.png',
     };
@@ -921,6 +932,21 @@ window.quartoToggleColorScheme=()=>{document.body.classList.add('quarto-dark');s
     assert.notDeepEqual(bh, await crop(one.png, one.rects[cellName(0, 'base', 'rest')]), 'the frozen frame is a turned pose, not the rest pose');
   });
 
+  await check('marks: a short hover animation without fill is still running at the freeze (followups 6)', async () => {
+    // Hover is forced one cell at a time, and the freeze comes after. A finite animation that does
+    // not fill could end before it and leave the cell at rest. 10 ms, frozen at 5: the from frame.
+    const css = '@keyframes go{from{fill:#00ff00}to{fill:#0000ff}} .sq{fill:#ff0000} svg:hover .sq{animation:go 10ms steps(1,end)}';
+    // 24 rows, so 48 hover cells are forced one after another (review of ac85f06).
+    const rows = Array.from({ length: 24 }, (_, i) => changed(`brief-${i}`, { css, durationMs: 5 }));
+    const s = await sheet(rows);
+    assert.deepEqual(s.errors, []);
+    for (let i = 0; i < rows.length; i++) {
+      near(await pixel(s.png, s.rects[cellName(i, 'base', 'hover')]), [0, 255, 0], `row ${i} base hover`);
+      near(await pixel(s.png, s.rects[cellName(i, 'head', 'hover')]), [0, 255, 0], `row ${i} head hover`);
+      near(await pixel(s.png, s.rects[cellName(i, 'head', 'rest')]), [255, 0, 0], `row ${i} head rest`);
+    }
+  });
+
   await check('marks: hover looks like rest', async () => {
     const s = await sheet([changed('still', {}), changed('h', { css: HOVER })]);
     assert.deepEqual(s.hoverLikeRest, [{ base: true, head: true }, { base: false, head: false }]);
@@ -978,8 +1004,8 @@ window.quartoToggleColorScheme=()=>{document.body.classList.add('quarto-dark');s
     assert.deepEqual(rep.errors, []);
     assert.equal(rep.marks.base, '0.1.0-alpha.10'); assert.equal(rep.marks.head, '0.1.0-alpha.14');
     assert.deepEqual(rep.marks.rows.map((r) => [r.slug, r.state]), [['a', 'changed'], ['new', 'added'], ['gone', 'removed']]);
-    assert.deepEqual(rep.marks.rows[0].hoverLikeRest, { base: true, head: false });
-    assert.deepEqual(rep.marks.rows[1].hoverLikeRest, { base: false, head: true });
+    assert.deepEqual(rep.marks.rows[0].hoverLikeRest, { light: { base: true, head: false }, dark: { base: true, head: false } });
+    assert.deepEqual(rep.marks.rows[1].hoverLikeRest, { light: { base: false, head: true }, dark: { base: false, head: true } });
     assert.deepEqual(rep.marks.omitted, []);
     assert.deepEqual([rep.marks.light, rep.marks.dark], ['marks-light.png', 'marks-dark.png']);
     for (const f of ['marks-light.png', 'marks-dark.png']) assert.ok(existsSync(join(out, f)), f);

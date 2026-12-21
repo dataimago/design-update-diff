@@ -268,6 +268,66 @@ check('marks: an unreadable workspace list never says "declared" (followups 2)',
   assert.deepEqual(e2, ['marks: base: @dataimago/brand is declared in package.json but not installed']);
 });
 
+check('marks: pnpm-workspace.yaml must be inside the project and small (followups 3)', () => {
+  const outside = mtmp(); writeFileSync(join(outside, 'ws.yaml'), 'packages:\n  - apps/*\n');
+  const p = mtmp();
+  writeFileSync(join(p, 'package.json'), '{"name":"root","private":true}');
+  symlinkSync(join(outside, 'ws.yaml'), join(p, 'pnpm-workspace.yaml'));
+  assert.throws(() => readWorkspacePatterns(join(p, 'pnpm-workspace.yaml'), p), /pnpm-workspace\.yaml resolves outside the project/);
+  assert.deepEqual(readWorkspacePatterns(join(p, 'pnpm-workspace.yaml')), ['apps/*'], 'without a root, as tools/design-update reads it');
+  assert.deepEqual(findBrand(p), { state: 'unresolved', why: 'could not be looked for in the workspace members (pnpm-workspace.yaml resolves outside the project)' });
+  const q = mtmp();
+  writeFileSync(join(q, 'pnpm-workspace.yaml'), 'packages:\n' + '  - apps/*\n'.repeat(8000));
+  assert.throws(() => readWorkspacePatterns(join(q, 'pnpm-workspace.yaml'), q), /pnpm-workspace\.yaml is too large/);
+  assert.deepEqual(readWorkspacePatterns(join(q, 'absent.yaml'), q), []);
+  const r = mtmp(); execFileSync('mkfifo', [join(r, 'pnpm-workspace.yaml')]);
+  assert.throws(() => readWorkspacePatterns(join(r, 'pnpm-workspace.yaml'), r), /pnpm-workspace\.yaml is not a file/, 'a FIFO is refused, not skipped (review of ac85f06)');
+});
+
+check('marks: a package outside the project names pnpm\'s global virtual store (followups 10)', () => {
+  const store = mtmp(); const real = brand(join(store, 'pkg'), { marks: [{ slug: 'x' }] });
+  const p = mtmp(); brand(p, { install: false });
+  mkdirSync(join(p, 'node_modules', '@dataimago'), { recursive: true });
+  symlinkSync(real, join(p, 'node_modules', '@dataimago', 'brand'));
+  assert.deepEqual(findBrand(p), { state: 'unresolved', why: "resolves outside the project, which the marks step does not read (pnpm's global virtual store installs packages there)" });
+});
+
+check('marks: a FIFO is refused without blocking (followups 11)', () => {
+  const p = mtmp(); const dir = brand(p, { marks: [{ slug: 'x' }] });
+  rmSync(join(dir, 'dist', 'marks.json'));
+  execFileSync('mkfifo', [join(dir, 'dist', 'marks.json')]);
+  assert.throws(() => readMarks(dir, p), /dist\/marks\.json is not a file/);
+});
+
+check('marks: a Chromium launched after the deadline is closed (followups 4)', async () => {
+  const b = mtmp(), h = mtmp();
+  brand(b, { marks: [{ slug: 'a' }] }); brand(h, { marks: [{ slug: 'a', css: '.sq{fill:red}' }] });
+  let closed = 0;
+  const chromium = { launch: () => new Promise((r) => setTimeout(() => r({ close: async () => { closed += 1; } }), 80)) };
+  const errors = [];
+  assert.equal(await captureMarks({ chromium, baseDir: b, headDir: h, outDir: mtmp(), errors, deadline: 10 }), undefined);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(closed, 1, 'the late browser is closed');
+  assert.deepEqual(errors, ['marks: the marks step passed its 0.01 s deadline; the marks are not shown']);
+});
+
+check('marks: errors from a sheet abandoned at the deadline are dropped (followups 5)', async () => {
+  const b = mtmp(), h = mtmp();
+  brand(b, { marks: [{ slug: 'a' }] }); brand(h, { marks: [{ slug: 'a', css: '.sq{fill:red}' }] });
+  const chromium = { launch: async () => ({ close: async () => {} }) };
+  const draw = async ({ errors }) => { await new Promise((r) => setTimeout(r, 60)); errors.push('marks: a (head): hover could not be forced; its hover cell may show the rest pose'); return { png: Buffer.alloc(1), hoverLikeRest: [{ base: false, head: false }] }; };
+  const errors = [];
+  assert.equal(await captureMarks({ chromium, baseDir: b, headDir: h, outDir: mtmp(), errors, deadline: 20, draw }), undefined);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(errors, ['marks: the marks step passed its 0.02 s deadline; the marks are not shown']);
+  // within the deadline, the sheet's errors are kept
+  const kept = [];
+  const quick = async ({ errors: e }) => { e.push('marks: a (head): hover could not be forced; its hover cell may show the rest pose'); return { png: Buffer.alloc(1), hoverLikeRest: [{ base: false, head: true }] }; };
+  const r = await captureMarks({ chromium, baseDir: b, headDir: h, outDir: mtmp(), errors: kept, deadline: 5000, draw: quick });
+  assert.equal(kept.length, 2, kept.join(';'));
+  assert.deepEqual(r.rows[0].hoverLikeRest, { light: { base: false, head: true }, dark: { base: false, head: true } });
+});
+
 check('marks: escapes are refused', () => {
   const evil = mtmp(); writeFileSync(join(evil, 'marks.json'), '[]'); writeFileSync(join(evil, 'x.svg'), '<svg/>');
   const p = mtmp(); const dir = brand(p, { marks: [{ slug: 'ok' }, { slug: 'leak' }] });
@@ -319,7 +379,7 @@ check('marks: the omitted list stops at MARKS.omitted and counts the rest (follo
   const mixed = layoutRows([...rows.slice(0, 579), { slug: 'zc', state: 'removed' }, { slug: 'zd', state: 'removed' }], 8000).more;
   assert.deepEqual(mixed, { changed: 0, added: 0, removed: 2 });
   // post accepts what capture writes at the cap
-  const marks = { base: null, head: '1', rows: drawn.map((r) => ({ slug: r.slug, state: r.state, hoverLikeRest: { base: false, head: false } })), omitted, more, light: 'marks-light.png', dark: 'marks-dark.png' };
+  const marks = { base: null, head: '1', rows: drawn.map((r) => ({ slug: r.slug, state: r.state, hoverLikeRest: { light: { base: false, head: false }, dark: { base: false, head: false } } })), omitted, more, light: 'marks-light.png', dark: 'marks-dark.png' };
   const md = renderComment({ report: { targets: [], marks }, version: null, runUrl: null, images: () => null });
   assert.ok(!md.includes('unexpected shape'), md.slice(0, 300));
   assert.ok(md.includes('0 changed, 586 added, 0 removed.'), 'the summary counts the unlisted marks too');
@@ -913,8 +973,8 @@ const OLD_SCOPE = '_Measured: computed styles of the listed elements and full-pa
 const marksBlock = {
   base: '0.1.0-alpha.10', head: '0.1.0-alpha.14',
   rows: [
-    { slug: 'kogels-lamp', state: 'changed', hoverLikeRest: { base: false, head: true } },
-    { slug: 'arno-slab', state: 'added', hoverLikeRest: { base: false, head: false } },
+    { slug: 'kogels-lamp', state: 'changed', hoverLikeRest: { light: { base: false, head: true }, dark: { base: false, head: true } } },
+    { slug: 'arno-slab', state: 'added', hoverLikeRest: { light: { base: false, head: false }, dark: { base: false, head: false } } },
   ],
   omitted: [{ slug: 'z', state: 'added' }],
   light: 'marks-light.png', dark: 'marks-dark.png',
@@ -928,12 +988,28 @@ check('post: renders the daily marks section', () => {
   const sec = md.slice(at);
   assert.ok(sec.includes("1 changed, 2 added, 0 removed. Navbar form; hover forced with motion allowed, frozen at each mark's duration."), sec);
   const order = ['**light**', '![marks light](https://github.com/o/r/blob/abc123/marks-light.png?raw=true)', '**dark**', '![marks dark](https://github.com/o/r/blob/abc123/marks-dark.png?raw=true)',
-    'Hover looks like rest (the hover cell matches the rest cell):', '- `kogels-lamp` (head)', "Not drawn (past the sheet's height):", '- `z` (new)'];
+    'Hover looks like rest (the hover cell matches the rest cell, on both sheets unless one is named):', '- `kogels-lamp` (head)', "Not drawn (past the sheet's height):", '- `z` (new)'];
   let last = -1;
   for (const o of order) { const i = sec.indexOf(o); assert.ok(i > last, `"${o}" missing or out of order:\n${sec}`); last = i; }
   assert.ok(!sec.includes('`arno-slab` ('), 'a row with a drawn hover is not listed');
   const none = renderComment({ ...baseArgs, report: { ...sampleReport, marks: { ...marksBlock, base: null } } });
   assert.ok(none.includes('### Daily marks (`@dataimago/brand` `none` → `0.1.0-alpha.14`)'));
+});
+
+check('post: "hover looks like rest" names the mode when only one sheet shows it (followups 9)', () => {
+  const f = (lb, lh, db, dh) => ({ light: { base: lb, head: lh }, dark: { base: db, head: dh } });
+  const rows = [
+    { slug: 'both-modes', state: 'changed', hoverLikeRest: f(false, true, false, true) },
+    { slug: 'dark-only', state: 'changed', hoverLikeRest: f(false, false, false, true) },
+    { slug: 'mixed', state: 'changed', hoverLikeRest: f(true, false, true, true) },
+    { slug: 'light-base', state: 'removed', hoverLikeRest: f(true, false, false, false) },
+    { slug: 'same-dark', state: 'changed', hoverLikeRest: f(false, false, true, true) },
+    { slug: 'split', state: 'changed', hoverLikeRest: f(true, false, false, true) },
+  ];
+  const md = renderComment({ ...baseArgs, report: { ...sampleReport, marks: { ...marksBlock, rows, omitted: [] } } });
+  for (const line of ['Hover looks like rest (the hover cell matches the rest cell, on both sheets unless one is named):',
+    '- `both-modes` (head)', '- `dark-only` (head in dark)', '- `mixed` (base in light and dark, head in dark)', '- `light-base` (base in light)',
+    '- `same-dark` (base and head in dark)', '- `split` (base in light, head in dark)']) assert.ok(md.includes(line), `${line}\n${md}`);
 });
 
 check('post: the scope line names the marks only when they are drawn', () => {
@@ -946,7 +1022,7 @@ check('post: the scope line names the marks only when they are drawn', () => {
 check('post: a malformed marks block is an unexpected shape', () => {
   const row = marksBlock.rows[0];
   const bad = [
-    { rows: [{ ...row, slug: 'a`|b' }] }, { rows: [{ ...row, state: 'gone' }] }, { rows: [{ ...row, hoverLikeRest: { base: 'yes' } }] },
+    { rows: [{ ...row, slug: 'a`|b' }] }, { rows: [{ ...row, state: 'gone' }] }, { rows: [{ ...row, hoverLikeRest: { base: 'yes' } }] }, { rows: [{ ...row, hoverLikeRest: { base: true, head: false } }] }, { rows: [{ ...row, hoverLikeRest: { light: { base: true, head: false } } }] },
     { light: '../x.png' }, { rows: Array.from({ length: 501 }, () => row) }, { base: 'v'.repeat(81) }, { omitted: [{ slug: 'z', state: 'nope' }] }, { head: 3 },
   ];
   for (const b of bad) {
